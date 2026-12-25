@@ -16,80 +16,7 @@ pub struct AsyncUdpSocket {
 impl AsyncUdpSocket {
     /// Create an asynchronous UDP socket from the given configuration.
     pub fn from_config(config: &UdpConfig) -> io::Result<Self> {
-        config.validate()?;
-
-        let socket = Socket::new(
-            config.socket_family.to_domain(),
-            config.socket_type.to_sock_type(),
-            Some(Protocol::UDP),
-        )?;
-
-        socket.set_nonblocking(true)?;
-
-        // Set socket options based on configuration
-        if let Some(flag) = config.reuseaddr {
-            socket.set_reuse_address(flag)?;
-        }
-        #[cfg(any(
-            target_os = "android",
-            target_os = "dragonfly",
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "ios",
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "tvos",
-            target_os = "visionos",
-            target_os = "watchos"
-        ))]
-        if let Some(flag) = config.reuseport {
-            socket.set_reuse_port(flag)?;
-        }
-        if let Some(flag) = config.broadcast {
-            socket.set_broadcast(flag)?;
-        }
-        if let Some(ttl) = config.ttl {
-            socket.set_ttl_v4(ttl)?;
-        }
-        if let Some(hoplimit) = config.hoplimit {
-            socket.set_unicast_hops_v6(hoplimit)?;
-        }
-        if let Some(timeout) = config.read_timeout {
-            socket.set_read_timeout(Some(timeout))?;
-        }
-        if let Some(timeout) = config.write_timeout {
-            socket.set_write_timeout(Some(timeout))?;
-        }
-        if let Some(size) = config.recv_buffer_size {
-            socket.set_recv_buffer_size(size)?;
-        }
-        if let Some(size) = config.send_buffer_size {
-            socket.set_send_buffer_size(size)?;
-        }
-        if let Some(tos) = config.tos {
-            socket.set_tos_v4(tos)?;
-        }
-        crate::apply_tclass_v6(&socket, config.tclass_v6)?;
-        if let Some(only_v6) = config.only_v6 {
-            socket.set_only_v6(only_v6)?;
-        }
-        if let Some(on) = config.recv_pktinfo {
-            crate::udp::set_recv_pktinfo(&socket, config.socket_family, on)?;
-        }
-
-        // Linux: optional interface name
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-        if let Some(iface) = &config.bind_device {
-            socket.bind_device(Some(iface.as_bytes()))?;
-        }
-
-        // bind to the specified address if provided
-        if let Some(addr) = config.bind_addr {
-            socket.bind(&addr.into())?;
-        }
-
+        let socket = super::configured_socket(config, true)?;
         let inner = UdpSocket::from_std(socket.into())?;
 
         Ok(Self {
@@ -141,6 +68,32 @@ impl AsyncUdpSocket {
     /// Receive data asynchronously.
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         crate::with_timeout(self.read_timeout, self.inner.recv_from(buf)).await
+    }
+
+    /// Sends a datagram with optional packet information on Unix.
+    /// The configured write timeout includes waiting for socket readiness.
+    #[cfg(unix)]
+    pub async fn send_msg(
+        &self,
+        buf: &[u8],
+        target: SocketAddr,
+        meta: Option<&super::UdpSendMeta>,
+    ) -> io::Result<usize> {
+        let operation = self.inner.async_io(tokio::io::Interest::WRITABLE, || {
+            super::message::send(self.as_raw_fd(), buf, target, meta)
+        });
+        crate::with_timeout(self.write_timeout, operation).await
+    }
+
+    /// Receives a datagram and reports truncation on Unix. Enable
+    /// [`UdpConfig::with_recv_pktinfo`] for destination and interface metadata.
+    /// The configured read timeout includes waiting for socket readiness.
+    #[cfg(unix)]
+    pub async fn recv_msg(&self, buf: &mut [u8]) -> io::Result<super::UdpRecvMeta> {
+        let operation = self.inner.async_io(tokio::io::Interest::READABLE, || {
+            super::message::receive(self.as_raw_fd(), buf)
+        });
+        crate::with_timeout(self.read_timeout, operation).await
     }
 
     /// Retrieve the local socket address.
