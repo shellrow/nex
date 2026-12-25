@@ -1,35 +1,25 @@
 //! Support for sending and receiving data link layer packets using Linux's `AF_PACKET`.
 
-extern crate libc;
-
 use crate::bindings::linux;
 use crate::{RawReceiver, RawSender};
 use nex_core::interface::Interface;
-use nex_core::mac::MacAddr;
 use std::io;
 use std::mem;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn network_addr_to_sockaddr(
-    ni: &Interface,
-    storage: *mut libc::sockaddr_storage,
-    proto: libc::c_int,
-) -> usize {
-    // SAFETY: `storage` points to writable `sockaddr_storage`, whose size and
-    // alignment are sufficient for `sockaddr_ll`; the pointer is used only
-    // during this call.
-    unsafe {
-        let sll: *mut libc::sockaddr_ll = mem::transmute(storage);
-        (*sll).sll_family = libc::AF_PACKET as libc::sa_family_t;
-        if let Some(MacAddr(a, b, c, d, e, f)) = ni.mac_addr {
-            (*sll).sll_addr = [a, b, c, d, e, f, 0, 0];
-        }
-        (*sll).sll_protocol = (proto as u16).to_be();
-        (*sll).sll_halen = 6;
-        (*sll).sll_ifindex = ni.index as i32;
-        mem::size_of::<libc::sockaddr_ll>()
+fn packet_address(interface: &Interface, protocol: u16) -> libc::sockaddr_ll {
+    // SAFETY: An all-zero sockaddr_ll is a valid empty packet address.
+    let mut address: libc::sockaddr_ll = unsafe { mem::zeroed() };
+    address.sll_family = libc::AF_PACKET as libc::sa_family_t;
+    address.sll_protocol = protocol.to_be();
+    address.sll_ifindex = interface.index as i32;
+    address.sll_halen = 6;
+    if let Some(mac) = interface.mac_addr {
+        address.sll_addr[..6].copy_from_slice(&mac.octets());
     }
+    address
 }
 
 /// Configuration for the Linux datalink backend.
@@ -101,9 +91,11 @@ impl Default for Config {
     }
 }
 
-/// Create a data link channel using the Linux's `AF_PACKET` socket type.
-#[inline]
-pub(crate) fn channel(network_interface: &Interface, config: Config) -> io::Result<super::Channel> {
+/// Open one nonblocking packet socket for either channel implementation.
+pub(crate) fn open_socket(
+    network_interface: &Interface,
+    config: Config,
+) -> io::Result<(OwnedFd, libc::sockaddr_ll)> {
     let eth_p_all = 0x0003;
     let (typ, proto) = match config.channel_type {
         super::ChannelType::Layer2 => (libc::SOCK_RAW, eth_p_all),
@@ -114,7 +106,7 @@ pub(crate) fn channel(network_interface: &Interface, config: Config) -> io::Resu
     let raw_socket = unsafe {
         libc::socket(
             libc::AF_PACKET,
-            typ | libc::SOCK_CLOEXEC,
+            typ | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
             proto.to_be() as i32,
         )
     };
@@ -123,17 +115,17 @@ pub(crate) fn channel(network_interface: &Interface, config: Config) -> io::Resu
     }
     // SAFETY: `raw_socket` was just created and exclusive ownership is
     // transferred exactly once to this guard.
-    let socket = unsafe { nex_sys::FileDesc::from_raw(raw_socket) };
-    // SAFETY: A zero bit pattern is a valid initial socket address storage.
-    let mut addr: libc::sockaddr_storage = unsafe { mem::zeroed() };
-    let len = network_addr_to_sockaddr(network_interface, &mut addr, proto as i32);
-
-    let send_addr = (&addr as *const libc::sockaddr_storage) as *const libc::sockaddr;
-
-    // Bind to interface
-    // SAFETY: `send_addr` points into live address storage and `len` is the
-    // initialized sockaddr_ll size.
-    if unsafe { libc::bind(socket.as_raw(), send_addr, len as libc::socklen_t) } == -1 {
+    let socket = unsafe { OwnedFd::from_raw_fd(raw_socket) };
+    let address = packet_address(network_interface, proto);
+    // SAFETY: The packet address is initialized and lives through bind.
+    if unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            (&address as *const libc::sockaddr_ll).cast(),
+            mem::size_of_val(&address) as libc::socklen_t,
+        )
+    } == -1
+    {
         return Err(io::Error::last_os_error());
     }
 
@@ -148,7 +140,7 @@ pub(crate) fn channel(network_interface: &Interface, config: Config) -> io::Resu
         // exact length supplied for the duration of setsockopt.
         if unsafe {
             libc::setsockopt(
-                socket.as_raw(),
+                socket.as_raw_fd(),
                 linux::SOL_PACKET,
                 linux::PACKET_ADD_MEMBERSHIP,
                 (&pmr as *const linux::packet_mreq) as *const libc::c_void,
@@ -181,16 +173,13 @@ pub(crate) fn channel(network_interface: &Interface, config: Config) -> io::Resu
         if fanout.rollover {
             typ |= linux::PACKET_FANOUT_FLAG_ROLLOVER;
         }
-        // set uniqueid flag -- probably not needed atm.
-        // PACKET_FANOUT_FLAG_UNIQUEID
-        // https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=4a69a864209e9ab436d4a58e8028ac96cc873d15
         let arg: libc::c_uint = fanout.group_id as u32 | (typ << 16);
 
         // SAFETY: The descriptor is open and `arg` remains readable with the
         // exact length supplied for the duration of setsockopt.
         if unsafe {
             libc::setsockopt(
-                socket.as_raw(),
+                socket.as_raw_fd(),
                 linux::SOL_PACKET,
                 linux::PACKET_FANOUT,
                 (&arg as *const libc::c_uint) as *const libc::c_void,
@@ -202,24 +191,20 @@ pub(crate) fn channel(network_interface: &Interface, config: Config) -> io::Resu
         }
     }
 
-    // Enable nonblocking
-    // SAFETY: The descriptor is open and F_SETFL retains no borrowed pointers.
-    if unsafe { libc::fcntl(socket.as_raw(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
+    Ok((socket, address))
+}
 
+pub(crate) fn channel(network_interface: &Interface, config: Config) -> io::Result<super::Channel> {
+    let (socket, send_addr) = open_socket(network_interface, config)?;
     let fd = Arc::new(socket);
     let sender = Box::new(RawSenderImpl {
         socket: fd.clone(),
         write_buffer: vec![0; config.write_buffer_size],
-        // SAFETY: `addr` was initialized as a sockaddr_ll above and remains
-        // live while this same-sized value is copied.
-        send_addr: unsafe { *(send_addr as *const libc::sockaddr_ll) },
-        send_addr_len: len,
+        send_addr,
         timeout: config.write_timeout,
     });
     let receiver = Box::new(RawReceiverImpl {
-        socket: fd.clone(),
+        socket: fd,
         read_buffer: vec![0; config.read_buffer_size],
         timeout: config.read_timeout,
         filter: LoopbackFilter::new(network_interface, config.suppress_loopback_duplicates),
@@ -229,10 +214,9 @@ pub(crate) fn channel(network_interface: &Interface, config: Config) -> io::Resu
 }
 
 struct RawSenderImpl {
-    socket: Arc<nex_sys::FileDesc>,
+    socket: Arc<OwnedFd>,
     write_buffer: Vec<u8>,
     send_addr: libc::sockaddr_ll,
-    send_addr_len: usize,
     timeout: Option<Duration>,
 }
 
@@ -251,110 +235,58 @@ impl RawSender for RawSenderImpl {
             )));
         }
         let len = num_packets.checked_mul(packet_size)?;
-        if len <= self.write_buffer.len() {
-            let min = std::cmp::min(self.write_buffer.len(), len);
-            let mut_slice = &mut self.write_buffer;
-
-            let mut pollfd = libc::pollfd {
-                fd: self.socket.as_raw(),
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-
-            // poll timeout in milliseconds
-            // -1: wait indefinitely
-            let timeout_ms = poll_timeout_ms(self.timeout);
-
-            for chunk in mut_slice[..min].chunks_mut(packet_size) {
-                func(chunk);
-                let send_addr =
-                    (&self.send_addr as *const libc::sockaddr_ll) as *const libc::sockaddr;
-
-                // SAFETY: `pollfd` points to one initialized descriptor for the
-                // duration of poll.
-                let ret = unsafe {
-                    libc::poll(
-                        &mut pollfd as *mut libc::pollfd,
-                        1,
-                        timeout_ms as libc::c_int,
-                    )
-                };
-
-                if ret == -1 {
-                    return Some(Err(io::Error::last_os_error()));
-                } else if ret == 0 {
-                    return Some(Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out")));
-                } else if pollfd.revents & libc::POLLOUT != 0 {
-                    // SAFETY: `send_addr` points to `self.send_addr`, which
-                    // remains alive and has the supplied `sockaddr_ll` length.
-                    let send_result = unsafe {
-                        nex_sys::send_to(
-                            self.socket.as_raw(),
-                            chunk,
-                            send_addr,
-                            self.send_addr_len as libc::socklen_t,
-                        )
-                    };
-                    if let Err(e) = send_result {
-                        return Some(Err(e));
-                    }
-                } else {
-                    return Some(Err(io::Error::other("Unexpected poll event")));
-                }
+        for chunk in self.write_buffer.get_mut(..len)?.chunks_mut(packet_size) {
+            func(chunk);
+            if let Err(error) = send_frame(&self.socket, &self.send_addr, self.timeout, chunk) {
+                return Some(Err(error));
             }
-
-            Some(Ok(()))
-        } else {
-            None
         }
+        Some(Ok(()))
     }
 
-    #[inline]
     fn send(&mut self, packet: &[u8]) -> Option<io::Result<()>> {
-        let mut pollfd = libc::pollfd {
-            fd: self.socket.as_raw(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-
-        // poll timeout in milliseconds
-        // -1: wait indefinitely
-        let timeout_ms = poll_timeout_ms(self.timeout);
-
-        // SAFETY: `pollfd` points to one initialized descriptor for the
-        // duration of poll.
-        let ret = unsafe {
-            libc::poll(
-                &mut pollfd as *mut libc::pollfd,
-                1,
-                timeout_ms as libc::c_int,
-            )
-        };
-
-        if ret == -1 {
-            Some(Err(io::Error::last_os_error()))
-        } else if ret == 0 {
-            Some(Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out")))
-        } else if pollfd.revents & libc::POLLOUT != 0 {
-            // Socket is ready for writing
-            let send_addr = (&self.send_addr as *const libc::sockaddr_ll).cast();
-            // SAFETY: `send_addr` points to `self.send_addr`, which remains
-            // alive and has the supplied `sockaddr_ll` length.
-            match unsafe {
-                nex_sys::send_to(
-                    self.socket.as_raw(),
-                    packet,
-                    send_addr,
-                    self.send_addr_len as libc::socklen_t,
-                )
-            } {
-                Err(e) => Some(Err(e)),
-                Ok(_) => Some(Ok(())),
-            }
-        } else {
-            Some(Err(io::Error::other("Unexpected poll event")))
-        }
+        Some(send_frame(
+            &self.socket,
+            &self.send_addr,
+            self.timeout,
+            packet,
+        ))
     }
+}
+
+fn send_frame(
+    socket: &OwnedFd,
+    address: &libc::sockaddr_ll,
+    timeout: Option<Duration>,
+    packet: &[u8],
+) -> io::Result<()> {
+    let mut pollfd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: poll receives one initialized descriptor for the duration of the call.
+    match unsafe { libc::poll(&mut pollfd, 1, poll_timeout_ms(timeout)) } {
+        -1 => return Err(io::Error::last_os_error()),
+        0 => return Err(io::ErrorKind::TimedOut.into()),
+        _ if pollfd.revents & libc::POLLOUT == 0 => {
+            return Err(io::Error::other("Unexpected poll event"));
+        }
+        _ => {}
+    }
+    // SAFETY: The address is readable for exactly the supplied length.
+    let sent = unsafe {
+        nex_sys::send_to(
+            socket.as_raw_fd(),
+            packet,
+            (address as *const libc::sockaddr_ll).cast(),
+            mem::size_of_val(address) as libc::socklen_t,
+        )
+    }?;
+    if sent != packet.len() {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
 }
 
 /// Only metadata from the bound loopback interface may suppress a copy.
@@ -442,7 +374,7 @@ fn receive_filtered(
 }
 
 struct RawReceiverImpl {
-    socket: Arc<nex_sys::FileDesc>,
+    socket: Arc<OwnedFd>,
     read_buffer: Vec<u8>,
     timeout: Option<Duration>,
     filter: LoopbackFilter,
@@ -452,7 +384,7 @@ impl RawReceiver for RawReceiverImpl {
     fn next(&mut self) -> io::Result<&[u8]> {
         let length = receive_filtered(self.timeout, Instant::now, |remaining| {
             let mut pollfd = libc::pollfd {
-                fd: self.socket.as_raw(),
+                fd: self.socket.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
@@ -464,7 +396,7 @@ impl RawReceiver for RawReceiverImpl {
             } else if ret == 0 {
                 Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out"))
             } else if pollfd.revents & libc::POLLIN != 0 {
-                receive_packet(self.socket.as_raw(), &mut self.read_buffer, self.filter)
+                receive_packet(self.socket.as_raw_fd(), &mut self.read_buffer, self.filter)
             } else {
                 Err(io::Error::other("Unexpected poll event"))
             }

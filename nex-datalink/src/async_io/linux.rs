@@ -1,39 +1,17 @@
 //! Asynchronous raw socket support for Linux using epoll.
 
+use crate::Config;
 use crate::async_io::{AsyncChannel, AsyncRawSender};
-use crate::bindings::linux;
 use crate::linux::{LoopbackFilter, receive_packet};
-use crate::{ChannelType, Config};
 use async_io::Async;
 use futures_core::stream::Stream;
 use nex_core::interface::Interface;
-use nex_core::mac::MacAddr;
 use std::io;
 use std::mem;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-
-fn network_addr_to_sockaddr(
-    ni: &Interface,
-    storage: *mut libc::sockaddr_storage,
-    proto: libc::c_int,
-) -> usize {
-    // SAFETY: `storage` points to writable `sockaddr_storage`, whose size and
-    // alignment are sufficient for `sockaddr_ll`; it is used only in this call.
-    unsafe {
-        let sll: *mut libc::sockaddr_ll = mem::transmute(storage);
-        (*sll).sll_family = libc::AF_PACKET as libc::sa_family_t;
-        if let Some(MacAddr(a, b, c, d, e, f)) = ni.mac_addr {
-            (*sll).sll_addr = [a, b, c, d, e, f, 0, 0];
-        }
-        (*sll).sll_protocol = (proto as u16).to_be();
-        (*sll).sll_halen = 6;
-        (*sll).sll_ifindex = ni.index as i32;
-        mem::size_of::<libc::sockaddr_ll>()
-    }
-}
 
 #[derive(Debug)]
 struct Inner {
@@ -62,7 +40,11 @@ impl AsyncRawSender for AsyncRawSocketSender {
             )
         };
         if ret >= 0 {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(if ret as usize == packet.len() {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::WriteZero.into())
+            });
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::WouldBlock {
@@ -122,96 +104,7 @@ fn poll_receive_filtered(
 
 /// Create a new asynchronous raw socket channel.
 pub fn channel(network_interface: &Interface, config: Config) -> io::Result<AsyncChannel> {
-    let eth_p_all = 0x0003;
-    let (typ, proto) = match config.channel_type {
-        ChannelType::Layer2 => (libc::SOCK_RAW, eth_p_all),
-        ChannelType::Layer3(proto) => (libc::SOCK_DGRAM, proto as i32),
-    };
-    // SAFETY: `socket` receives valid AF_PACKET arguments and retains no
-    // borrowed pointers.
-    let raw_fd = unsafe {
-        libc::socket(
-            libc::AF_PACKET,
-            typ | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            (proto as u16).to_be() as i32,
-        )
-    };
-    if raw_fd == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `raw_fd` was just opened and exclusive ownership transfers to
-    // this guard exactly once.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-    // SAFETY: A zero bit pattern is a valid initial socket address storage.
-    let mut addr: libc::sockaddr_storage = unsafe { mem::zeroed() };
-    let len = network_addr_to_sockaddr(network_interface, &mut addr, proto);
-    // SAFETY: `network_addr_to_sockaddr` initialized `addr` as sockaddr_ll.
-    let send_addr = unsafe { *(&addr as *const _ as *const libc::sockaddr_ll) };
-    let bind_addr = (&addr as *const libc::sockaddr_storage) as *const libc::sockaddr;
-
-    // SAFETY: `bind_addr` points into live initialized storage for `len` bytes.
-    if unsafe { libc::bind(fd.as_raw_fd(), bind_addr, len as libc::socklen_t) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-
-    if config.promiscuous {
-        // SAFETY: A zero bit pattern is valid for a packet membership request.
-        let mut request: linux::packet_mreq = unsafe { mem::zeroed() };
-        request.mr_ifindex = network_interface.index as i32;
-        request.mr_type = linux::PACKET_MR_PROMISC as u16;
-        // SAFETY: The descriptor is open and `request` remains readable for
-        // the exact size supplied to setsockopt.
-        if unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                linux::SOL_PACKET,
-                linux::PACKET_ADD_MEMBERSHIP,
-                (&request as *const linux::packet_mreq).cast(),
-                mem::size_of::<linux::packet_mreq>() as libc::socklen_t,
-            )
-        } == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
-    }
-
-    if let Some(fanout) = config.linux_fanout {
-        use crate::FanoutType;
-
-        let mut fanout_type = match fanout.fanout_type {
-            FanoutType::Hash => linux::PACKET_FANOUT_HASH,
-            FanoutType::LoadBalance => linux::PACKET_FANOUT_LB,
-            FanoutType::Cpu => linux::PACKET_FANOUT_CPU,
-            FanoutType::Rollover => linux::PACKET_FANOUT_ROLLOVER,
-            FanoutType::Random => linux::PACKET_FANOUT_RND,
-            FanoutType::QueueMapping => linux::PACKET_FANOUT_QM,
-            FanoutType::ClassicBpf => linux::PACKET_FANOUT_CBPF,
-            FanoutType::ExtendedBpf => linux::PACKET_FANOUT_EBPF,
-        } as u32;
-        if fanout.defrag {
-            fanout_type |= linux::PACKET_FANOUT_FLAG_DEFRAG;
-        }
-        if fanout.rollover {
-            fanout_type |= linux::PACKET_FANOUT_FLAG_ROLLOVER;
-        }
-        let argument: libc::c_uint = fanout.group_id as u32 | (fanout_type << 16);
-        // SAFETY: The descriptor is open and `argument` remains readable for
-        // the exact size supplied to setsockopt.
-        if unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                linux::SOL_PACKET,
-                linux::PACKET_FANOUT,
-                (&argument as *const libc::c_uint).cast(),
-                mem::size_of::<libc::c_uint>() as libc::socklen_t,
-            )
-        } == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
-    }
-
+    let (fd, send_addr) = crate::linux::open_socket(network_interface, (&config).into())?;
     let inner = Arc::new(Inner {
         fd: Async::new_nonblocking(fd)?,
         send_addr,
