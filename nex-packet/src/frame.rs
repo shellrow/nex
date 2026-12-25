@@ -7,9 +7,8 @@ use crate::{
     icmp::{IcmpHeader, IcmpPacket},
     icmpv6::{Icmpv6Header, Icmpv6Packet},
     ip::IpNextProtocol,
-    ipv4::{Ipv4Header, Ipv4Packet},
-    ipv6::{Ipv6ExtensionHeader, Ipv6Header, Ipv6Packet},
-    packet::Packet,
+    ipv4::{Ipv4Header, parse_ipv4_parts},
+    ipv6::{Ipv6Header, ipv6_layout},
     parse::{ParseError, ParseMode},
     tcp::{TcpHeader, TcpPacket},
     udp::{UdpHeader, UdpPacket},
@@ -181,76 +180,14 @@ impl<'a> FrameSlice<'a> {
     }
 
     fn parse_ipv6(&mut self, bytes: &'a [u8]) -> Result<(), ParseError> {
-        if bytes.len() < 40 {
-            return Err(ParseError::BufferTooShort {
-                context: "IPv6 frame",
-                minimum: 40,
-                actual: bytes.len(),
-            });
+        let layout = ipv6_layout(bytes, false, |_, _| {})?;
+        self.network = Some(&bytes[..layout.header_len]);
+        self.ip_protocol = Some(layout.protocol);
+        if layout.noninitial_fragment {
+            self.payload = layout.payload;
+            return Ok(());
         }
-        if bytes[0] >> 4 != 6 {
-            return Err(ParseError::Malformed {
-                context: "IPv6 frame version",
-            });
-        }
-        let declared_payload = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
-        let packet_len = 40usize
-            .checked_add(declared_payload)
-            .map(|length| length.min(bytes.len()))
-            .ok_or(ParseError::InvalidLength {
-                context: "IPv6 frame payload length",
-                value: declared_payload,
-            })?;
-        let mut next = bytes[6];
-        let mut cursor = 40usize;
-        loop {
-            let extension_len = match next {
-                0 | 43 | 60 => {
-                    if cursor + 2 > packet_len {
-                        return Err(ParseError::Truncated {
-                            context: "IPv6 extension header",
-                            expected: cursor + 2,
-                            actual: packet_len,
-                        });
-                    }
-                    (bytes[cursor + 1] as usize + 1) * 8
-                }
-                44 => 8,
-                51 => {
-                    if cursor + 2 > packet_len {
-                        return Err(ParseError::Truncated {
-                            context: "IPv6 authentication header",
-                            expected: cursor + 2,
-                            actual: packet_len,
-                        });
-                    }
-                    (bytes[cursor + 1] as usize + 2) * 4
-                }
-                _ => break,
-            };
-            let end = cursor
-                .checked_add(extension_len)
-                .filter(|end| *end <= packet_len)
-                .ok_or(ParseError::Truncated {
-                    context: "IPv6 extension header",
-                    expected: cursor.saturating_add(extension_len),
-                    actual: packet_len,
-                })?;
-            let noninitial_fragment =
-                next == 44 && u16::from_be_bytes([bytes[cursor + 2], bytes[cursor + 3]]) >> 3 != 0;
-            next = bytes[cursor];
-            cursor = end;
-            if noninitial_fragment {
-                self.network = Some(&bytes[..cursor]);
-                self.ip_protocol = Some(IpNextProtocol::new(next));
-                self.payload = &bytes[cursor..packet_len];
-                return Ok(());
-            }
-        }
-        self.network = Some(&bytes[..cursor]);
-        let protocol = IpNextProtocol::new(next);
-        self.ip_protocol = Some(protocol);
-        self.parse_transport(protocol, &bytes[cursor..packet_len])
+        self.parse_transport(layout.protocol, layout.payload)
     }
 
     fn parse_transport(
@@ -293,7 +230,12 @@ impl<'a> FrameSlice<'a> {
                 8
             }
             IpNextProtocol::Icmp | IpNextProtocol::Icmpv6 => {
-                if bytes.len() < 4 {
+                let valid_family = matches!(
+                    (self.ethertype, protocol),
+                    (Some(EtherType::Ipv4), IpNextProtocol::Icmp)
+                        | (Some(EtherType::Ipv6), IpNextProtocol::Icmpv6)
+                );
+                if !valid_family || bytes.len() < 8 {
                     self.payload = bytes;
                     return Ok(());
                 }
@@ -345,7 +287,8 @@ impl Frame {
         option: ParseOption,
         mode: ParseMode,
     ) -> Result<Self, ParseError> {
-        parse_frame_from_bytes(Bytes::copy_from_slice(packet), option, mode.is_strict())
+        Ok(FrameView::try_from_buf_with_mode(packet, option, mode)?
+            .into_owned(Bytes::copy_from_slice))
     }
 
     /// Parse an owned frame using the requested validation mode.
@@ -354,7 +297,8 @@ impl Frame {
         option: ParseOption,
         mode: ParseMode,
     ) -> Result<Self, ParseError> {
-        parse_frame_from_bytes(packet, option, mode.is_strict())
+        let store = |slice: &[u8]| packet.slice_ref(slice);
+        Ok(FrameView::parse(&packet, option, mode, store)?.into_owned(store))
     }
 
     /// Parse a frame using validation-oriented strict IP parsing.
@@ -378,9 +322,8 @@ impl Frame {
 
 /// Borrowed-payload frame view with decoded owned headers.
 ///
-/// This compatibility type constructs decoded header values and may allocate
-/// for packet options. Use [`FrameSlice`] when allocation-free layer slicing is
-/// required.
+/// The payload is never copied. IPv4 and TCP options may allocate storage.
+/// Use [`FrameSlice`] for allocation-free inspection of layer boundaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameView<'a> {
     pub datalink: Option<DatalinkLayer>,
@@ -401,29 +344,145 @@ impl<'a> FrameView<'a> {
         Some(crate::quic::QuicDatagram::new(self.payload, options))
     }
 
-    /// Decode headers using a temporary input copy and borrow the payload from `packet`.
+    /// Decode headers and borrow the payload directly from `packet`.
     pub fn from_buf(packet: &'a [u8], option: ParseOption) -> Option<Self> {
         Self::try_from_buf(packet, option).ok()
     }
 
     /// Parse a frame view and return a structured error on failure.
     pub fn try_from_buf(packet: &'a [u8], option: ParseOption) -> Result<Self, ParseError> {
-        let owned = Bytes::copy_from_slice(packet);
-        let frame = Frame::try_from_bytes(owned.clone(), option)?;
-        // Parsed payloads share the input allocation, including IP-only frames.
-        let payload = if frame.payload.is_empty() {
-            &packet[..0]
+        Self::try_from_buf_with_mode(packet, option, ParseMode::Lenient)
+    }
+
+    /// Decode headers using the requested IP validation mode.
+    pub fn try_from_buf_with_mode(
+        packet: &'a [u8],
+        option: ParseOption,
+        mode: ParseMode,
+    ) -> Result<Self, ParseError> {
+        Self::parse(packet, option, mode, Bytes::copy_from_slice)
+    }
+
+    fn into_owned(self, store: impl Fn(&[u8]) -> Bytes) -> Frame {
+        Frame {
+            datalink: self.datalink,
+            ip: self.ip,
+            transport: self.transport,
+            payload: store(self.payload),
+            packet_len: self.packet_len,
+        }
+    }
+
+    fn parse(
+        packet: &'a [u8],
+        option: ParseOption,
+        mode: ParseMode,
+        store: impl Fn(&[u8]) -> Bytes,
+    ) -> Result<Self, ParseError> {
+        let (ethernet, network) = if option.from_ip_packet {
+            let payload = packet.get(option.offset..).ok_or(ParseError::Malformed {
+                context: "frame IP header",
+            })?;
+            let header = ip_link_header(payload).ok_or(ParseError::Malformed {
+                context: "frame IP header",
+            })?;
+            (header, payload)
         } else {
-            let start = frame.payload.as_ptr() as usize - owned.as_ptr() as usize;
-            &packet[start..start + frame.payload.len()]
+            EthernetPacket::parse_parts(packet)?
         };
-        Ok(FrameView {
-            datalink: frame.datalink,
-            ip: frame.ip,
-            transport: frame.transport,
+        let ethertype = ethernet.ethertype;
+        let mut datalink = DatalinkLayer {
+            ethernet: Some(ethernet),
+            arp: None,
+        };
+        let mut payload = network;
+        if ethertype == EtherType::Arp
+            && let Ok((header, rest)) = ArpPacket::parse_parts(network)
+        {
+            datalink.arp = Some(header);
+            payload = rest;
+        }
+        let mut view = Self {
+            datalink: Some(datalink),
+            ip: None,
+            transport: None,
             payload,
-            packet_len: frame.packet_len,
-        })
+            packet_len: packet.len(),
+        };
+        let mut ip = IpLayer {
+            ipv4: None,
+            ipv6: None,
+            icmp: None,
+            icmpv6: None,
+        };
+        let strict = mode.is_strict();
+        let parsed = match ethertype {
+            EtherType::Ipv4 => parse_ipv4_parts(network, strict, &store).map(|(header, rest)| {
+                let protocol = header.next_level_protocol;
+                let fragment = header.fragment_offset != 0;
+                ip.ipv4 = Some(header);
+                (protocol, fragment, rest)
+            }),
+            EtherType::Ipv6 => ipv6_layout(network, strict, |_, _| {}).map(|layout| {
+                ip.ipv6 = Some(layout.header);
+                (layout.protocol, layout.noninitial_fragment, layout.payload)
+            }),
+            _ => return Ok(view),
+        };
+        // Keep undecodable layers intact for inspection in capture mode.
+        match parsed {
+            Err(error) if strict => return Err(error),
+            Err(_) => {}
+            Ok((protocol, fragment, rest)) => {
+                view.payload = rest;
+                if !fragment {
+                    view.decode_transport(protocol, &mut ip, store);
+                }
+            }
+        }
+        view.ip = Some(ip);
+        Ok(view)
+    }
+
+    fn decode_transport(
+        &mut self,
+        protocol: IpNextProtocol,
+        ip: &mut IpLayer,
+        store: impl Fn(&[u8]) -> Bytes,
+    ) {
+        let mut transport = TransportLayer {
+            tcp: None,
+            udp: None,
+        };
+        match protocol {
+            IpNextProtocol::Tcp => {
+                if let Ok((header, rest)) = TcpPacket::parse_parts(self.payload, store) {
+                    transport.tcp = Some(header);
+                    self.payload = rest;
+                }
+                self.transport = Some(transport);
+            }
+            IpNextProtocol::Udp => {
+                if let Ok((header, rest)) = UdpPacket::parse_parts(self.payload) {
+                    transport.udp = Some(header);
+                    self.payload = rest;
+                }
+                self.transport = Some(transport);
+            }
+            IpNextProtocol::Icmp if ip.ipv4.is_some() => {
+                if let Ok((header, rest)) = IcmpPacket::parse_parts(self.payload) {
+                    ip.icmp = Some(header);
+                    self.payload = rest;
+                }
+            }
+            IpNextProtocol::Icmpv6 if ip.ipv6.is_some() => {
+                if let Ok((header, rest)) = Icmpv6Packet::parse_parts(self.payload) {
+                    ip.icmpv6 = Some(header);
+                    self.payload = rest;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -465,254 +524,6 @@ fn is_likely_ipv6_packet(packet: &[u8]) -> bool {
         return false;
     }
     (packet[0] >> 4) == 6
-}
-
-fn parse_arp_packet(packet: Bytes, frame: &mut Frame) {
-    match ArpPacket::from_bytes(packet.clone()) {
-        Some(arp_packet) => {
-            if let Some(datalink) = &mut frame.datalink {
-                datalink.arp = Some(arp_packet.header);
-                frame.payload = arp_packet.payload;
-            }
-        }
-        None => {
-            if let Some(datalink) = &mut frame.datalink {
-                datalink.arp = None;
-            }
-            frame.payload = packet;
-        }
-    }
-}
-
-fn parse_ipv4_packet(packet: Bytes, frame: &mut Frame, strict: bool) -> Result<(), ParseError> {
-    let parsed = if strict {
-        Ipv4Packet::try_from_bytes_with_mode(packet.clone(), ParseMode::Strict)
-    } else {
-        Ipv4Packet::try_from_bytes(packet.clone())
-    };
-    match parsed {
-        Ok(ipv4_packet) => {
-            let (header, payload) = ipv4_packet.into_parts();
-            let proto = header.next_level_protocol;
-            let noninitial_fragment = header.fragment_offset != 0;
-            frame.ip = Some(IpLayer {
-                ipv4: Some(header),
-                ipv6: None,
-                icmp: None,
-                icmpv6: None,
-            });
-            if noninitial_fragment {
-                frame.payload = payload;
-                return Ok(());
-            }
-            match proto {
-                IpNextProtocol::Tcp => {
-                    parse_tcp_packet(payload, frame);
-                }
-                IpNextProtocol::Udp => {
-                    parse_udp_packet(payload, frame);
-                }
-                IpNextProtocol::Icmp => {
-                    parse_icmp_packet(payload, frame);
-                }
-                _ => {
-                    frame.payload = payload;
-                }
-            }
-            Ok(())
-        }
-        Err(err) if strict => Err(err),
-        Err(_) => {
-            frame.payload = packet;
-            frame.ip = Some(IpLayer {
-                ipv4: None,
-                ipv6: None,
-                icmp: None,
-                icmpv6: None,
-            });
-            Ok(())
-        }
-    }
-}
-
-fn parse_ipv6_packet(packet: Bytes, frame: &mut Frame, strict: bool) -> Result<(), ParseError> {
-    let parsed = if strict {
-        Ipv6Packet::try_from_bytes_with_mode(packet.clone(), ParseMode::Strict)
-    } else {
-        Ipv6Packet::try_from_bytes(packet.clone())
-    };
-    match parsed {
-        Ok(ipv6_packet) => {
-            let proto = ipv6_packet.extensions.last().map_or(
-                ipv6_packet.header.next_header,
-                Ipv6ExtensionHeader::next_protocol,
-            );
-            let noninitial_fragment = ipv6_packet.extensions.iter().any(|extension| {
-                matches!(extension, Ipv6ExtensionHeader::Fragment { offset, .. } if *offset != 0)
-            });
-            let (header, payload) = ipv6_packet.into_parts();
-            frame.ip = Some(IpLayer {
-                ipv4: None,
-                ipv6: Some(header),
-                icmp: None,
-                icmpv6: None,
-            });
-            if noninitial_fragment {
-                frame.payload = payload;
-                return Ok(());
-            }
-            match proto {
-                IpNextProtocol::Tcp => {
-                    parse_tcp_packet(payload, frame);
-                }
-                IpNextProtocol::Udp => {
-                    parse_udp_packet(payload, frame);
-                }
-                IpNextProtocol::Icmpv6 => {
-                    parse_icmpv6_packet(payload, frame);
-                }
-                _ => {
-                    frame.payload = payload;
-                }
-            }
-            Ok(())
-        }
-        Err(err) if strict => Err(err),
-        Err(_) => {
-            frame.payload = packet;
-            frame.ip = Some(IpLayer {
-                ipv4: None,
-                ipv6: None,
-                icmp: None,
-                icmpv6: None,
-            });
-            Ok(())
-        }
-    }
-}
-
-fn parse_tcp_packet(packet: Bytes, frame: &mut Frame) {
-    match TcpPacket::from_bytes(packet.clone()) {
-        Some(tcp_packet) => {
-            let (header, payload) = tcp_packet.into_parts();
-            frame.transport = Some(TransportLayer {
-                tcp: Some(header),
-                udp: None,
-            });
-            frame.payload = payload;
-        }
-        None => {
-            frame.transport = Some(TransportLayer {
-                tcp: None,
-                udp: None,
-            });
-            frame.payload = packet;
-        }
-    }
-}
-
-fn parse_udp_packet(packet: Bytes, frame: &mut Frame) {
-    match UdpPacket::from_bytes(packet.clone()) {
-        Some(udp_packet) => {
-            let (header, payload) = udp_packet.into_parts();
-            frame.transport = Some(TransportLayer {
-                tcp: None,
-                udp: Some(header),
-            });
-            frame.payload = payload;
-        }
-        None => {
-            frame.transport = Some(TransportLayer {
-                tcp: None,
-                udp: None,
-            });
-            frame.payload = packet;
-        }
-    }
-}
-
-fn parse_frame_from_bytes(
-    packet: Bytes,
-    option: ParseOption,
-    strict: bool,
-) -> Result<Frame, ParseError> {
-    let packet_len = packet.len();
-    let mut frame = Frame {
-        datalink: None,
-        ip: None,
-        transport: None,
-        payload: Bytes::new(),
-        packet_len,
-    };
-
-    let ethernet_packet =
-        if option.from_ip_packet {
-            let header = packet.get(option.offset..).and_then(ip_link_header).ok_or(
-                ParseError::Malformed {
-                    context: "frame IP header",
-                },
-            )?;
-            EthernetPacket {
-                header,
-                payload: packet.slice(option.offset..),
-            }
-        } else {
-            EthernetPacket::try_from_bytes(packet)?
-        };
-
-    let ether_type = ethernet_packet.get_ethertype();
-    let (ether_header, ether_payload) = ethernet_packet.into_parts();
-    frame.datalink = Some(DatalinkLayer {
-        ethernet: Some(ether_header),
-        arp: None,
-    });
-
-    match ether_type {
-        EtherType::Ipv4 => parse_ipv4_packet(ether_payload, &mut frame, strict)?,
-        EtherType::Ipv6 => parse_ipv6_packet(ether_payload, &mut frame, strict)?,
-        EtherType::Arp => parse_arp_packet(ether_payload, &mut frame),
-        _ => frame.payload = ether_payload,
-    }
-
-    Ok(frame)
-}
-
-fn parse_icmp_packet(packet: Bytes, frame: &mut Frame) {
-    match IcmpPacket::from_bytes(packet.clone()) {
-        Some(icmp_packet) => {
-            let header = icmp_packet.header;
-            let payload = packet.slice(crate::icmp::ICMP_COMMON_HEADER_LEN..);
-            if let Some(ip) = &mut frame.ip {
-                ip.icmp = Some(header);
-            }
-            frame.payload = payload;
-        }
-        None => {
-            if let Some(ip) = &mut frame.ip {
-                ip.icmp = None;
-            }
-            frame.payload = packet;
-        }
-    }
-}
-
-fn parse_icmpv6_packet(packet: Bytes, frame: &mut Frame) {
-    match Icmpv6Packet::from_bytes(packet.clone()) {
-        Some(icmpv6_packet) => {
-            let header = icmpv6_packet.header;
-            let payload = packet.slice(crate::icmpv6::ICMPV6_COMMON_HEADER_LEN..);
-            if let Some(ip) = &mut frame.ip {
-                ip.icmpv6 = Some(header);
-            }
-            frame.payload = payload;
-        }
-        None => {
-            if let Some(ip) = &mut frame.ip {
-                ip.icmpv6 = None;
-            }
-            frame.payload = packet;
-        }
-    }
 }
 
 #[cfg(test)]
