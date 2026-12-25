@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased (0.30.0)
+
+### Migration
+
+- `Ipv6PacketBuilder::header_bytes()` now returns `Result<Bytes, BuildError>`. Use `builder.header_bytes()?` to validate the chain and calculate the payload length before encoding.
+- `Ipv6Packet` includes extension headers in `Packet::header()`, `header_len()` and `total_len()`. Use `&packet.header()[..IPV6_HEADER_LEN]` for just the base header. Authentication headers are now decoded as extensions. No integrity verification is performed.
+- `UdpRecvMeta` has a new `truncated` field. Include it in struct literals and handle it or use `..` in patterns. A truncated datagram has already been consumed.
+- Strict IPv4 parsing rejects a zero total length. Use the default lenient mode for offloaded captures. Generic Ethernet, IP, TCP and UDP parsers now return the same specific errors as their inherent methods. A TCP option extending past its header returns `ParseError::Truncated`.
+
+### Packets
+
+- `FrameView` decodes directly from the input and supports `try_from_buf_with_mode`. Frames without IPv4 or TCP options need no heap allocation in this view. Owned frames parsed from a slice copy only retained data.
+- IPv6 serialization keeps the first extension type and the rest of the chain intact. Typed builder extensions must agree with the preceding next-header fields. IPv4 and TCP preserve extra zero padding after the end of options. `TcpOptionPacket::data()` borrows option bytes.
+- UDP checksums no longer serialize the entire datagram. The advanced checksum functions now include the extra payload in the UDP length field. Mutable UDP checksums exclude capture padding. Invalid lengths no longer panic during payload access or produce a new checksum. Internet checksum calculation processes words in blocks and handles odd slice boundaries.
+
+### Sockets and datalink
+
+- Unix `AsyncUdpSocket` supports `send_msg` and `recv_msg` with configured timeouts. Apple platforms support IPv4 and IPv6 packet-info options. Both synchronous and asynchronous Unix receivers report datagram truncation.
+- Linux and Android share packet socket setup across sync and async channels. BPF and Npcap reuse the record queue across receive batches and discard partial results on malformed input. Channel validation rejects buffer sizes that cannot fit a Rust slice.
+
 ## 0.29.0
 
 ### Breaking changes
