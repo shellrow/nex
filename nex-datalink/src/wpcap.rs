@@ -363,7 +363,7 @@ impl RawReceiver for RawReceiverImpl {
                     "Npcap reported bytes beyond the receive buffer",
                 )
             })?;
-            self.packets = bpf::parse_records(bytes)?;
+            bpf::parse_records(bytes, &mut self.packets)?;
         }
         let (start, len) = self.packets.pop_front().ok_or_else(|| {
             io::Error::new(

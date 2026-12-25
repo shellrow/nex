@@ -81,10 +81,9 @@ impl Stream for AsyncBpfSocketReceiver {
                 )
             };
             if ret >= 0 {
-                me.packets = match parse_records(&buffer[..ret as usize]) {
-                    Ok(packets) => packets,
-                    Err(err) => return Poll::Ready(Some(Err(err))),
-                };
+                if let Err(err) = parse_records(&buffer[..ret as usize], &mut me.packets) {
+                    return Poll::Ready(Some(Err(err)));
+                }
             } else {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::WouldBlock {
