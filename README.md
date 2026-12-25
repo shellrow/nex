@@ -28,7 +28,7 @@ fn source_address(packet: &[u8]) -> Option<Ipv4Addr> {
 
 See the [examples](https://github.com/shellrow/nex/tree/main/examples) for packet capture and socket usage. The [packet guide](https://github.com/shellrow/nex/blob/main/docs/PACKET_MODEL.md) covers parsing, buffer ownership, IPv6 extensions, and DNS migration. See the [changelog](CHANGELOG.md) for API changes.
 
-Applications using conversions between `nex-core` and `netdev` interface types should use `netdev` 0.48 with nex 0.29.
+Applications using conversions between `nex-core` and `netdev` interface types should use `netdev` 0.48 with nex 0.30.
 
 ## Features
 
