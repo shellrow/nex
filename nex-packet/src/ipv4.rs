@@ -212,81 +212,25 @@ pub struct Ipv4Packet {
 impl Packet for Ipv4Packet {
     type Header = Ipv4Header;
 
-    fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
+    fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
         Self::try_from_buf(bytes)
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
     }
 
-    fn try_from_bytes(bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
+    fn try_from_bytes(bytes: Bytes) -> Result<Self, ParseError> {
         Self::try_from_bytes(bytes)
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
     }
 
     fn to_bytes(&self) -> Bytes {
-        // 1. Version/IHL + DSCP/ECN
-        let mut tmp_buf = BytesMut::with_capacity(60); // max header size
-        for option in &self.header.options {
-            let number = option.header.number.value();
-            let type_byte =
-                (option.header.copied << 7) | (option.header.class << 5) | (number & 0b0001_1111);
-            tmp_buf.put_u8(type_byte);
-
-            match option.header.number {
-                Ipv4OptionType::EOL | Ipv4OptionType::NOP => {}
-                _ => {
-                    let len = option
-                        .header
-                        .length
-                        .unwrap_or((option.data.len() + 2) as u8);
-                    tmp_buf.put_u8(len);
-                    tmp_buf.extend_from_slice(&option.data);
-                }
-            }
-        }
-
-        let padding_len = (4 - (tmp_buf.len() % 4)) % 4;
-        tmp_buf.resize(tmp_buf.len() + padding_len, 0);
-
-        let header_len = IPV4_HEADER_LEN + tmp_buf.len();
-
-        let total_len_expected = header_len + self.payload.len();
-
-        let header_len_words = (header_len / 4) as u8;
-
         let mut buf = BytesMut::with_capacity(self.total_len());
-
-        buf.put_u8(self.header.version << 4 | header_len_words);
-        buf.put_u8(self.header.dscp << 2 | self.header.ecn);
-
-        // 2. Fixed header fields
-        // Keep header total length consistent with the actual serialized packet length.
-        let total_length = total_len_expected.min(u16::MAX as usize) as u16;
-        buf.put_u16(total_length);
-        buf.put_u16(self.header.identification);
-        buf.put_u16(((self.header.flags as u16) << 13) | self.header.fragment_offset);
-        buf.put_u8(self.header.ttl);
-        buf.put_u8(self.header.next_level_protocol.value());
-        buf.put_u16(self.header.checksum);
-        buf.extend_from_slice(&self.header.source.octets());
-        buf.extend_from_slice(&self.header.destination.octets());
-
-        // 3. options
-        buf.extend_from_slice(&tmp_buf);
-
-        // 4. payload
+        self.write_header(&mut buf);
         buf.extend_from_slice(&self.payload);
-
         buf.freeze()
     }
 
     fn header(&self) -> Bytes {
-        self.to_bytes().slice(..self.header_len())
+        let mut buf = BytesMut::with_capacity(self.header_len());
+        self.write_header(&mut buf);
+        buf.freeze()
     }
 
     fn payload(&self) -> Bytes {
@@ -294,7 +238,18 @@ impl Packet for Ipv4Packet {
     }
 
     fn header_len(&self) -> usize {
-        self.header.header_length as usize * 4
+        let option_bytes = self
+            .header
+            .options
+            .iter()
+            .map(|option| match option.header.number {
+                Ipv4OptionType::EOL | Ipv4OptionType::NOP => 1,
+                _ => 2 + option.data.len(),
+            })
+            .sum::<usize>();
+        // Preserve additional zero padding after EOL in captured headers.
+        (IPV4_HEADER_LEN + option_bytes.next_multiple_of(4))
+            .max(usize::from(self.header.header_length.min(15)) * 4)
     }
 
     fn payload_len(&self) -> usize {
@@ -311,6 +266,45 @@ impl Packet for Ipv4Packet {
 }
 
 impl Ipv4Packet {
+    fn write_header(&self, buf: &mut BytesMut) {
+        let header_len = self.header_len();
+        let header_len_words = (header_len / 4) as u8;
+        buf.put_u8(self.header.version << 4 | header_len_words);
+        buf.put_u8(self.header.dscp << 2 | self.header.ecn);
+
+        // Keep header total length consistent with the actual serialized packet length.
+        let total_length = (header_len + self.payload.len()).min(u16::MAX as usize) as u16;
+        buf.put_u16(total_length);
+        buf.put_u16(self.header.identification);
+        buf.put_u16(((self.header.flags as u16) << 13) | self.header.fragment_offset);
+        buf.put_u8(self.header.ttl);
+        buf.put_u8(self.header.next_level_protocol.value());
+        buf.put_u16(self.header.checksum);
+        buf.extend_from_slice(&self.header.source.octets());
+        buf.extend_from_slice(&self.header.destination.octets());
+
+        for option in &self.header.options {
+            let number = option.header.number.value();
+            let type_byte =
+                (option.header.copied << 7) | (option.header.class << 5) | (number & 0b0001_1111);
+            buf.put_u8(type_byte);
+
+            match option.header.number {
+                Ipv4OptionType::EOL | Ipv4OptionType::NOP => {}
+                _ => {
+                    let len = option
+                        .header
+                        .length
+                        .unwrap_or((option.data.len() + 2) as u8);
+                    buf.put_u8(len);
+                    buf.extend_from_slice(&option.data);
+                }
+            }
+        }
+
+        buf.resize(header_len, 0);
+    }
+
     /// Parse an IPv4 packet and return a structured error on failure.
     pub fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
         Self::try_from_buf_with_mode(bytes, ParseMode::Lenient)
@@ -362,21 +356,26 @@ impl Ipv4Packet {
 }
 
 fn parse_ipv4_from_slice(bytes: &[u8], strict: bool) -> Result<Ipv4Packet, ParseError> {
-    parse_ipv4_parts(bytes, strict, |range| Bytes::copy_from_slice(&bytes[range]))
+    let (header, payload) = parse_ipv4_parts(bytes, strict, Bytes::copy_from_slice)?;
+    Ok(Ipv4Packet {
+        header,
+        payload: Bytes::copy_from_slice(payload),
+    })
 }
 
 fn parse_ipv4_from_bytes(bytes: Bytes, strict: bool) -> Result<Ipv4Packet, ParseError> {
-    parse_ipv4_parts(&bytes, strict, |range| bytes.slice(range))
+    let (header, payload) = parse_ipv4_parts(&bytes, strict, |slice| bytes.slice_ref(slice))?;
+    Ok(Ipv4Packet {
+        header,
+        payload: bytes.slice_ref(payload),
+    })
 }
 
-fn parse_ipv4_parts<F>(
+pub(crate) fn parse_ipv4_parts(
     bytes: &[u8],
     strict: bool,
-    mut slice_bytes: F,
-) -> Result<Ipv4Packet, ParseError>
-where
-    F: FnMut(std::ops::Range<usize>) -> Bytes,
-{
+    store: impl Fn(&[u8]) -> Bytes,
+) -> Result<(Ipv4Header, &[u8]), ParseError> {
     if bytes.len() < IPV4_HEADER_LEN {
         return Err(ParseError::BufferTooShort {
             context: "IPv4 packet",
@@ -410,7 +409,7 @@ where
     }
 
     let declared_total_length = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
-    let effective_declared_total_length = if declared_total_length == 0 {
+    let effective_declared_total_length = if declared_total_length == 0 && !strict {
         // Some offloaded captures report a zero IPv4 total length even though the
         // full packet bytes are present in the capture buffer. Treat those as
         // "use the captured buffer length" for non-strict parsing.
@@ -499,7 +498,7 @@ where
                         number,
                         length: Some(len as u8),
                     },
-                    data: slice_bytes(i + 2..i + len),
+                    data: store(&bytes[i + 2..i + len]),
                 });
 
                 i += len;
@@ -507,8 +506,8 @@ where
         }
     }
 
-    Ok(Ipv4Packet {
-        header: Ipv4Header {
+    Ok((
+        Ipv4Header {
             version: version as u4,
             header_length: header_length as u4,
             dscp: (bytes[1] >> 2) as u6,
@@ -524,8 +523,8 @@ where
             destination: Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]),
             options,
         },
-        payload: slice_bytes(ihl_bytes..total_length),
-    })
+        &bytes[ihl_bytes..total_length],
+    ))
 }
 
 /// Represents a mutable IPv4 packet.
@@ -932,9 +931,7 @@ impl<'a> MutableIpv4Packet<'a> {
 pub fn checksum(packet: &Ipv4Packet) -> u16be {
     use crate::util;
 
-    let bytes = packet.to_bytes();
-    let len = packet.header_len();
-    util::checksum(&bytes[..len], 5)
+    util::checksum(&packet.header(), 5)
 }
 
 #[cfg(test)]

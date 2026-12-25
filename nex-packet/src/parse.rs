@@ -17,7 +17,7 @@ pub enum ParseMode {
     /// Preserve captured payload bytes when a declared length is missing or incomplete.
     #[default]
     Lenient,
-    /// Reject input whose captured length is shorter than its declared length.
+    /// Reject truncated IP packets, zero IPv4 total lengths and malformed IPv4 options.
     Strict,
 }
 

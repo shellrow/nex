@@ -242,34 +242,46 @@ pub struct Icmpv6Packet {
     pub payload: Bytes,
 }
 
+impl Icmpv6Packet {
+    #[inline]
+    pub(crate) fn parse_parts(
+        bytes: &[u8],
+    ) -> Result<(Icmpv6Header, &[u8]), crate::parse::ParseError> {
+        if bytes.len() < ICMPV6_HEADER_LEN {
+            return Err(crate::parse::ParseError::BufferTooShort {
+                context: "ICMPV6 packet",
+                minimum: ICMPV6_HEADER_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let header = Icmpv6Header {
+            icmpv6_type: Icmpv6Type::new(bytes[0]),
+            icmpv6_code: Icmpv6Code::new(bytes[1]),
+            checksum: u16::from_be_bytes([bytes[2], bytes[3]]),
+        };
+        Ok((header, &bytes[ICMPV6_COMMON_HEADER_LEN..]))
+    }
+}
+
 impl Packet for Icmpv6Packet {
     type Header = Icmpv6Header;
 
     fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
-        (|| -> Option<Self> {
-            if bytes.len() < ICMPV6_HEADER_LEN {
-                return None;
-            }
-            let icmpv6_type = Icmpv6Type::new(bytes[0]);
-            let icmpv6_code = Icmpv6Code::new(bytes[1]);
-            let checksum = u16::from_be_bytes([bytes[2], bytes[3]]);
-            let header = Icmpv6Header {
-                icmpv6_type,
-                icmpv6_code,
-                checksum,
-            };
-            let payload = Bytes::copy_from_slice(&bytes[ICMPV6_COMMON_HEADER_LEN..]);
-            Some(Icmpv6Packet { header, payload })
-        })()
-        .ok_or(crate::parse::ParseError::Malformed {
-            context: std::any::type_name::<Self>(),
+        let (header, payload) = Self::parse_parts(bytes)?;
+        Ok(Self {
+            header,
+            payload: Bytes::copy_from_slice(payload),
         })
     }
+
     fn try_from_bytes(bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
-        Self::from_buf(&bytes).ok_or(crate::parse::ParseError::Malformed {
-            context: std::any::type_name::<Self>(),
+        let (header, _) = Self::parse_parts(&bytes)?;
+        Ok(Self {
+            header,
+            payload: bytes.slice(ICMPV6_COMMON_HEADER_LEN..),
         })
     }
+
     fn to_bytes(&self) -> Bytes {
         let mut bytes = Vec::with_capacity(ICMPV6_COMMON_HEADER_LEN + self.payload.len());
         bytes.push(self.header.icmpv6_type.value());
