@@ -70,6 +70,21 @@ fn bench_serialization_and_checksum(c: &mut Criterion) {
     group.bench_function("owned_parse", |b| {
         b.iter(|| Ipv4Packet::try_from_bytes(Bytes::copy_from_slice(IPV4)))
     });
+    let datagram = [0x5a; 1472];
+    group.throughput(Throughput::Bytes(datagram.len() as u64));
+    group.bench_function("udp_ipv6_checksum", |b| {
+        let ip = std::net::Ipv6Addr::LOCALHOST;
+        b.iter(|| {
+            nex_packet::util::ipv6_checksum(
+                std::hint::black_box(&datagram),
+                3,
+                &[],
+                &ip,
+                &ip,
+                nex_packet::ip::IpNextProtocol::Udp,
+            )
+        })
+    });
     group.finish();
 }
 

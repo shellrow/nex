@@ -35,20 +35,14 @@ pub struct UdpPacket {
 
 impl Packet for UdpPacket {
     type Header = UdpHeader;
-    fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
+    fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
         Self::try_from_buf(bytes)
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
     }
-    fn try_from_bytes(mut bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
-        Self::try_from_bytes(bytes.split_to(bytes.len()))
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
+
+    fn try_from_bytes(bytes: Bytes) -> Result<Self, ParseError> {
+        Self::try_from_bytes(bytes)
     }
+
     fn to_bytes(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(UDP_HEADER_LEN + self.payload.len());
         buf.put_u16(self.header.source);
@@ -162,49 +156,36 @@ impl UdpPacket {
     }
 
     /// Parse a UDP packet and return a structured error on failure.
-    pub fn try_from_buf(mut bytes: &[u8]) -> Result<Self, ParseError> {
-        if bytes.len() < UDP_HEADER_LEN {
-            return Err(ParseError::BufferTooShort {
-                context: "UDP packet",
-                minimum: UDP_HEADER_LEN,
-                actual: bytes.len(),
-            });
-        }
-
-        let source = bytes.get_u16();
-        let destination = bytes.get_u16();
-        let length = bytes.get_u16();
-        let checksum = bytes.get_u16();
-
-        if length < UDP_HEADER_LEN as u16 {
-            return Err(ParseError::InvalidLength {
-                context: "UDP length",
-                value: length as usize,
-            });
-        }
-
-        let payload_len = length as usize - UDP_HEADER_LEN;
-        if bytes.len() < payload_len {
-            return Err(ParseError::Truncated {
-                context: "UDP payload",
-                expected: payload_len,
-                actual: bytes.len(),
-            });
-        }
-
-        Ok(UdpPacket {
-            header: UdpHeader {
-                source,
-                destination,
-                length,
-                checksum,
-            },
-            payload: Bytes::copy_from_slice(&bytes[..payload_len]),
+    #[inline]
+    pub fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
+        let (header, payload) = Self::parse_parts(bytes)?;
+        Ok(Self {
+            header,
+            payload: Bytes::copy_from_slice(payload),
         })
     }
 
-    /// Parse a UDP packet from owned bytes while preserving the payload slice.
-    pub fn try_from_bytes(bytes: Bytes) -> Result<Self, ParseError> {
+    /// Parse a packet from owned bytes while sharing the payload storage.
+    #[inline]
+    pub fn try_from_bytes(mut bytes: Bytes) -> Result<Self, ParseError> {
+        let header = Self::parse_header(&bytes)?;
+        bytes.truncate(usize::from(header.length));
+        bytes.advance(UDP_HEADER_LEN);
+        Ok(Self {
+            header,
+            payload: bytes,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn parse_parts(bytes: &[u8]) -> Result<(UdpHeader, &[u8]), ParseError> {
+        let header = Self::parse_header(bytes)?;
+        let payload = &bytes[UDP_HEADER_LEN..usize::from(header.length)];
+        Ok((header, payload))
+    }
+
+    #[inline]
+    fn parse_header(bytes: &[u8]) -> Result<UdpHeader, ParseError> {
         if bytes.len() < UDP_HEADER_LEN {
             return Err(ParseError::BufferTooShort {
                 context: "UDP packet",
@@ -234,14 +215,11 @@ impl UdpPacket {
             });
         }
 
-        Ok(UdpPacket {
-            header: UdpHeader {
-                source,
-                destination,
-                length,
-                checksum,
-            },
-            payload: bytes.slice(UDP_HEADER_LEN..UDP_HEADER_LEN + payload_len),
+        Ok(UdpHeader {
+            source,
+            destination,
+            length,
+            checksum,
         })
     }
 }
@@ -345,48 +323,38 @@ impl<'a> MutableUdpPacket<'a> {
         self.checksum_context
     }
 
-    /// Recomputes the UDP checksum if a pseudo-header context is available.
+    /// Recomputes the checksum over the declared datagram, excluding padding.
+    /// Returns `None` for missing context or an invalid nonzero length.
     pub fn recompute_checksum(&mut self) -> Option<u16> {
         let context = self.checksum_context?;
-
+        let length = self.length() as usize;
+        let datagram = match length {
+            0 => self.raw(),
+            UDP_HEADER_LEN.. => self.raw().get(..length)?,
+            _ => return None,
+        };
         let checksum = match context {
             TransportChecksumContext::Ipv4 {
                 source,
                 destination,
-            } => util::ipv4_checksum(
-                self.raw(),
-                3,
-                &[],
-                &source,
-                &destination,
-                IpNextProtocol::Udp,
-            ) as u16,
+            } => util::ipv4_checksum(datagram, 3, &[], &source, &destination, IpNextProtocol::Udp),
             TransportChecksumContext::Ipv6 {
                 source,
                 destination,
-            } => util::ipv6_checksum(
-                self.raw(),
-                3,
-                &[],
-                &source,
-                &destination,
-                IpNextProtocol::Udp,
-            ) as u16,
+            } => util::ipv6_checksum(datagram, 3, &[], &source, &destination, IpNextProtocol::Udp),
         };
-
         let checksum = encode_checksum(checksum);
         self.write_checksum(checksum);
         self.checksum.clear_dirty();
         Some(checksum)
     }
 
-    /// Returns the total length derived from the UDP length field.
+    /// Effective datagram length bounded by the header and available buffer.
+    /// A zero length uses the full buffer. Use [`Self::length`] for the wire value.
     pub fn total_len(&self) -> usize {
-        let field = u16::from_be_bytes([self.raw()[4], self.raw()[5]]);
-        if field == 0 {
-            self.raw().len()
-        } else {
-            field as usize
+        match self.length() {
+            0 => self.raw().len(),
+            length => usize::from(length).clamp(UDP_HEADER_LEN, self.raw().len()),
         }
     }
 
@@ -465,6 +433,22 @@ fn encode_checksum(checksum: u16) -> u16 {
     if checksum == 0 { u16::MAX } else { checksum }
 }
 
+// The UDP header ends on a word boundary. Add its three non-checksum
+// words directly so a split payload never needs to be serialized or copied.
+fn checksum_with_addresses(packet: &UdpPacket, extra_data: &[u8], address_sum: u32) -> u16 {
+    let len = packet.total_len() + extra_data.len();
+    let header_sum = u32::from(packet.header.source)
+        + u32::from(packet.header.destination)
+        + u32::from(len as u16);
+    let payload_sum = util::sum_be_words_joined(&packet.payload, usize::MAX, extra_data);
+    encode_checksum(util::transport_checksum(
+        address_sum,
+        IpNextProtocol::Udp,
+        len,
+        header_sum + payload_sum,
+    ))
+}
+
 /// Calculate a checksum for a packet built on IPv4.
 pub fn ipv4_checksum(packet: &UdpPacket, source: &Ipv4Addr, destination: &Ipv4Addr) -> u16be {
     ipv4_checksum_adv(packet, &[], source, destination)
@@ -472,25 +456,21 @@ pub fn ipv4_checksum(packet: &UdpPacket, source: &Ipv4Addr, destination: &Ipv4Ad
 
 /// Calculate a checksum for a packet built on IPv4. Advanced version which
 /// accepts an extra slice of data that will be included in the checksum
-/// as being part of the data portion of the packet.
+/// as part of both the UDP length and the checksummed payload.
 ///
-/// If `packet` contains an odd number of bytes the last byte will not be
-/// counted as the first byte of a word together with the first byte of
-/// `extra_data`.
+/// If `packet` has an odd length, its last byte and the first byte of
+/// `extra_data` form a single checksum word.
 pub fn ipv4_checksum_adv(
     packet: &UdpPacket,
     extra_data: &[u8],
     source: &Ipv4Addr,
     destination: &Ipv4Addr,
 ) -> u16be {
-    encode_checksum(util::ipv4_checksum(
-        packet.to_bytes().as_ref(),
-        3,
+    checksum_with_addresses(
+        packet,
         extra_data,
-        source,
-        destination,
-        IpNextProtocol::Udp,
-    ))
+        util::ipv4_word_sum(source) + util::ipv4_word_sum(destination),
+    )
 }
 
 /// Calculate a checksum for a packet built on IPv6.
@@ -500,25 +480,21 @@ pub fn ipv6_checksum(packet: &UdpPacket, source: &Ipv6Addr, destination: &Ipv6Ad
 
 /// Calculate the checksum for a packet built on IPv6. Advanced version which
 /// accepts an extra slice of data that will be included in the checksum
-/// as being part of the data portion of the packet.
+/// as part of both the UDP length and the checksummed payload.
 ///
-/// If `packet` contains an odd number of bytes the last byte will not be
-/// counted as the first byte of a word together with the first byte of
-/// `extra_data`.
+/// If `packet` has an odd length, its last byte and the first byte of
+/// `extra_data` form a single checksum word.
 pub fn ipv6_checksum_adv(
     packet: &UdpPacket,
     extra_data: &[u8],
     source: &Ipv6Addr,
     destination: &Ipv6Addr,
 ) -> u16be {
-    encode_checksum(util::ipv6_checksum(
-        packet.to_bytes().as_ref(),
-        3,
+    checksum_with_addresses(
+        packet,
         extra_data,
-        source,
-        destination,
-        IpNextProtocol::Udp,
-    ))
+        util::ipv6_word_sum(source) + util::ipv6_word_sum(destination),
+    )
 }
 
 #[cfg(test)]
