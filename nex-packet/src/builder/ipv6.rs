@@ -65,11 +65,14 @@ impl Ipv6PacketBuilder {
         self
     }
 
+    /// Sets the base header protocol. A typed first extension overrides this
+    /// value. For a raw first extension, specify its protocol here.
     pub fn next_header(mut self, proto: IpNextProtocol) -> Self {
         self.packet.header.next_header = proto;
         self
     }
 
+    /// Appends an extension. Its `next` field identifies the following header.
     pub fn extension(mut self, ext: Ipv6ExtensionHeader) -> Self {
         self.packet.extensions.push(ext);
         self
@@ -88,6 +91,23 @@ impl Ipv6PacketBuilder {
     /// Build the packet and return it
     pub fn build(mut self) -> Result<Ipv6Packet, BuildError> {
         let mut extensions_length = 0usize;
+        if let Some(first) = self
+            .packet
+            .extensions
+            .first()
+            .and_then(Ipv6ExtensionHeader::protocol)
+        {
+            self.packet.header.next_header = first;
+        }
+        for pair in self.packet.extensions.windows(2) {
+            if let Some(expected) = pair[1].protocol()
+                && pair[0].next_protocol() != expected
+            {
+                return Err(BuildError::SerializationFailed {
+                    context: "IPv6 extension chain",
+                });
+            }
+        }
         for extension in &self.packet.extensions {
             let extension_length = extension.len();
             match extension {
@@ -108,6 +128,16 @@ impl Ipv6PacketBuilder {
                         maximum: 0x1fff,
                         actual: *offset as usize,
                     });
+                }
+                Ipv6ExtensionHeader::Authentication { .. } => {
+                    if extension_length < 16 || extension_length % 8 != 0 || extension_length > 1024
+                    {
+                        return Err(BuildError::InvalidFieldLength {
+                            context: "IPv6 authentication header",
+                            expected: extension_length.clamp(16, 1024).next_multiple_of(8),
+                            actual: extension_length,
+                        });
+                    }
                 }
                 Ipv6ExtensionHeader::Raw { raw, .. } if raw.is_empty() => {
                     return Err(BuildError::LengthTooShort {
@@ -151,9 +181,9 @@ impl Ipv6PacketBuilder {
         self.build().map(|packet| packet.to_bytes())
     }
 
-    /// Get only the header bytes
-    pub fn header_bytes(&self) -> Bytes {
-        self.packet.header().slice(..)
+    /// Validate and encode the base header and all extensions without payload bytes.
+    pub fn header_bytes(&self) -> Result<Bytes, BuildError> {
+        self.clone().build().map(|packet| packet.header())
     }
 }
 

@@ -194,20 +194,14 @@ pub struct EthernetPacket {
 impl Packet for EthernetPacket {
     type Header = EthernetHeader;
 
-    fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
+    fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
         Self::try_from_buf(bytes)
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
     }
-    fn try_from_bytes(bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
+
+    fn try_from_bytes(bytes: Bytes) -> Result<Self, ParseError> {
         Self::try_from_bytes(bytes)
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
     }
+
     fn to_bytes(&self) -> Bytes {
         let mut buf = Vec::with_capacity(ETHERNET_HEADER_LEN + self.payload.len());
         buf.extend_from_slice(&self.header.to_bytes());
@@ -281,32 +275,24 @@ impl EthernetPacket {
 
     /// Parse an Ethernet packet and return a structured error on failure.
     pub fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
-        if bytes.len() < ETHERNET_HEADER_LEN {
-            return Err(ParseError::BufferTooShort {
-                context: "Ethernet packet",
-                minimum: ETHERNET_HEADER_LEN,
-                actual: bytes.len(),
-            });
-        }
-
-        let destination =
-            MacAddr::from_octets([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]]);
-        let source =
-            MacAddr::from_octets([bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let ethertype = EtherType::new(u16::from_be_bytes([bytes[12], bytes[13]]));
-
-        Ok(EthernetPacket {
-            header: EthernetHeader {
-                destination,
-                source,
-                ethertype,
-            },
-            payload: Bytes::copy_from_slice(&bytes[ETHERNET_HEADER_LEN..]),
+        let (header, payload) = Self::parse_parts(bytes)?;
+        Ok(Self {
+            header,
+            payload: Bytes::copy_from_slice(payload),
         })
     }
 
-    /// Parse an Ethernet packet from owned bytes while preserving the payload slice.
+    /// Parse a packet from owned bytes while sharing the payload storage.
     pub fn try_from_bytes(bytes: Bytes) -> Result<Self, ParseError> {
+        let (header, _) = Self::parse_parts(&bytes)?;
+        Ok(Self {
+            header,
+            payload: bytes.slice(ETHERNET_HEADER_LEN..),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn parse_parts(bytes: &[u8]) -> Result<(EthernetHeader, &[u8]), ParseError> {
         if bytes.len() < ETHERNET_HEADER_LEN {
             return Err(ParseError::BufferTooShort {
                 context: "Ethernet packet",
@@ -321,14 +307,14 @@ impl EthernetPacket {
             MacAddr::from_octets([bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11]]);
         let ethertype = EtherType::new(u16::from_be_bytes([bytes[12], bytes[13]]));
 
-        Ok(EthernetPacket {
-            header: EthernetHeader {
+        Ok((
+            EthernetHeader {
                 destination,
                 source,
                 ethertype,
             },
-            payload: bytes.slice(ETHERNET_HEADER_LEN..),
-        })
+            &bytes[ETHERNET_HEADER_LEN..],
+        ))
     }
 }
 

@@ -378,7 +378,10 @@ mod tests {
         first.resize(bpf::BPF_WORDALIGN(first.len()), 0);
         let second_start = first.len();
         first.extend(record(&[]));
-        let records = parse_records(&first).unwrap();
+        let mut records = VecDeque::with_capacity(8);
+        let capacity = records.capacity();
+        parse_records(&first, &mut records).unwrap();
+        assert_eq!(records.capacity(), capacity);
         assert_eq!(
             records,
             VecDeque::from([
@@ -387,8 +390,10 @@ mod tests {
             ])
         );
         for end in 1..bpf::BPF_HDR_FIELD_LEN {
-            assert!(parse_records(&first[..end]).is_err());
+            assert!(parse_records(&first[..end], &mut records).is_err());
         }
-        assert!(parse_records(&first[..first.len() - 1]).is_err());
+        assert!(parse_records(&first[..first.len() - 1], &mut records).is_err());
+        assert!(records.is_empty());
+        assert_eq!(records.capacity(), capacity);
     }
 }

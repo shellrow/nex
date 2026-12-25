@@ -322,7 +322,7 @@ impl RawReceiver for RawReceiverImpl {
             if len < 0 {
                 return Err(io::Error::last_os_error());
             }
-            self.packets = parse_records(&buffer[..len as usize])?;
+            parse_records(&buffer[..len as usize], &mut self.packets)?;
         }
         let (start, len) = self.packets.pop_front().ok_or_else(|| {
             io::Error::new(

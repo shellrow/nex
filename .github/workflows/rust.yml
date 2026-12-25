@@ -66,15 +66,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace
         run: cargo check --workspace --all-targets --all-features
+      - name: Run macOS tests
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --all-features
+      - name: Run Windows tests without the Npcap SDK
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --features async,winptap,serde
 
   cross-target-check:
-    name: Check (NetBSD and Android)
+    name: Check (NetBSD, FreeBSD and Android)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-netbsd,aarch64-linux-android
+          targets: x86_64-unknown-netbsd,x86_64-unknown-freebsd,aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p nex --lib --features async,serde --target x86_64-unknown-netbsd --target aarch64-linux-android
+      - run: cargo check -p nex --lib --features async,serde --target x86_64-unknown-netbsd --target x86_64-unknown-freebsd --target aarch64-linux-android

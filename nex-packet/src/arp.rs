@@ -335,13 +335,11 @@ pub struct ArpPacket {
     pub payload: Bytes,
 }
 
-impl Packet for ArpPacket {
-    type Header = ArpHeader;
-    fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
-        Self::try_from_bytes(Bytes::copy_from_slice(bytes))
-    }
-
-    fn try_from_bytes(bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
+impl ArpPacket {
+    #[inline]
+    pub(crate) fn parse_parts(
+        bytes: &[u8],
+    ) -> Result<(ArpHeader, &[u8]), crate::parse::ParseError> {
         use crate::parse::ParseError;
         if bytes.len() < ARP_HEADER_LEN {
             return Err(ParseError::BufferTooShort {
@@ -368,10 +366,9 @@ impl Packet for ArpPacket {
             bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
         ]);
         let target_proto_addr = Ipv4Addr::new(bytes[24], bytes[25], bytes[26], bytes[27]);
-        let payload = bytes.slice(ARP_HEADER_LEN..);
 
-        Ok(ArpPacket {
-            header: ArpHeader {
+        Ok((
+            ArpHeader {
                 hardware_type,
                 protocol_type,
                 hw_addr_len,
@@ -382,7 +379,26 @@ impl Packet for ArpPacket {
                 target_hw_addr,
                 target_proto_addr,
             },
-            payload,
+            &bytes[ARP_HEADER_LEN..],
+        ))
+    }
+}
+
+impl Packet for ArpPacket {
+    type Header = ArpHeader;
+    fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
+        let (header, payload) = Self::parse_parts(bytes)?;
+        Ok(Self {
+            header,
+            payload: Bytes::copy_from_slice(payload),
+        })
+    }
+
+    fn try_from_bytes(bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
+        let (header, _) = Self::parse_parts(&bytes)?;
+        Ok(Self {
+            header,
+            payload: bytes.slice(ARP_HEADER_LEN..),
         })
     }
 

@@ -172,8 +172,20 @@ pub(crate) fn validate_record_lengths(
     Ok(record_len)
 }
 
-pub(crate) fn parse_records(buffer: &[u8]) -> io::Result<VecDeque<(usize, usize)>> {
-    let mut packets = VecDeque::new();
+/// Reuse the receiver's queue without exposing records from a rejected batch.
+pub(crate) fn parse_records(
+    buffer: &[u8],
+    packets: &mut VecDeque<(usize, usize)>,
+) -> io::Result<()> {
+    packets.clear();
+    if let Err(error) = decode_records(buffer, packets) {
+        packets.clear();
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn decode_records(buffer: &[u8], packets: &mut VecDeque<(usize, usize)>) -> io::Result<()> {
     let mut cursor = 0;
     while cursor < buffer.len() {
         let remaining = buffer.len() - cursor;
@@ -197,7 +209,7 @@ pub(crate) fn parse_records(buffer: &[u8]) -> io::Result<VecDeque<(usize, usize)
             .checked_add(BPF_WORDALIGN(record_len))
             .ok_or_else(invalid_record)?;
     }
-    Ok(packets)
+    Ok(())
 }
 
 fn invalid_record() -> io::Error {

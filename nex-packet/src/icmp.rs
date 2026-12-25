@@ -182,34 +182,43 @@ pub struct IcmpPacket {
     pub payload: Bytes,
 }
 
+impl IcmpPacket {
+    #[inline]
+    pub(crate) fn parse_parts(
+        bytes: &[u8],
+    ) -> Result<(IcmpHeader, &[u8]), crate::parse::ParseError> {
+        if bytes.len() < ICMPV4_HEADER_LEN {
+            return Err(crate::parse::ParseError::BufferTooShort {
+                context: "ICMP packet",
+                minimum: ICMPV4_HEADER_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let header = IcmpHeader {
+            icmp_type: IcmpType::new(bytes[0]),
+            icmp_code: IcmpCode::new(bytes[1]),
+            checksum: u16::from_be_bytes([bytes[2], bytes[3]]),
+        };
+        Ok((header, &bytes[ICMP_COMMON_HEADER_LEN..]))
+    }
+}
+
 impl Packet for IcmpPacket {
     type Header = IcmpHeader;
 
     fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
-        (|| -> Option<Self> {
-            if bytes.len() < ICMPV4_HEADER_LEN {
-                return None;
-            }
-            let icmp_type = IcmpType::new(bytes[0]);
-            let icmp_code = IcmpCode::new(bytes[1]);
-            let checksum = u16::from_be_bytes([bytes[2], bytes[3]]);
-            let payload = Bytes::copy_from_slice(&bytes[ICMP_COMMON_HEADER_LEN..]);
-            Some(IcmpPacket {
-                header: IcmpHeader {
-                    icmp_type,
-                    icmp_code,
-                    checksum,
-                },
-                payload,
-            })
-        })()
-        .ok_or(crate::parse::ParseError::Malformed {
-            context: std::any::type_name::<Self>(),
+        let (header, payload) = Self::parse_parts(bytes)?;
+        Ok(Self {
+            header,
+            payload: Bytes::copy_from_slice(payload),
         })
     }
+
     fn try_from_bytes(bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
-        Self::from_buf(&bytes).ok_or(crate::parse::ParseError::Malformed {
-            context: std::any::type_name::<Self>(),
+        let (header, _) = Self::parse_parts(&bytes)?;
+        Ok(Self {
+            header,
+            payload: bytes.slice(ICMP_COMMON_HEADER_LEN..),
         })
     }
 

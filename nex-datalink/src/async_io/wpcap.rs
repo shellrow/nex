@@ -378,6 +378,7 @@ fn channel_with_api(
         let drained = drained.clone();
         thread::Builder::new().spawn(move || {
             let packet = read_packet;
+            let mut records = VecDeque::new();
             while !stop.load(Ordering::Acquire) {
                 // Only one kernel read batch may be pending in userspace.
                 let queue = packets.lock().unwrap_or_else(|e| e.into_inner());
@@ -429,7 +430,7 @@ fn channel_with_api(
                 if len == 0 {
                     continue;
                 }
-                let records = read_buffer
+                let parsed = read_buffer
                     .get(..len)
                     .ok_or_else(|| {
                         io::Error::new(
@@ -437,13 +438,13 @@ fn channel_with_api(
                             "Npcap reported bytes beyond the receive buffer",
                         )
                     })
-                    .and_then(bpf::parse_records);
-                match records {
-                    Ok(records) => {
+                    .and_then(|bytes| bpf::parse_records(bytes, &mut records));
+                match parsed {
+                    Ok(()) => {
                         let mut queue = packets.lock().unwrap_or_else(|e| e.into_inner());
                         queue.extend(
                             records
-                                .into_iter()
+                                .drain(..)
                                 .map(|(start, len)| Ok(read_buffer[start..start + len].to_vec())),
                         );
                     }

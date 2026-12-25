@@ -32,25 +32,55 @@ pub struct Ipv6Packet {
 impl Packet for Ipv6Packet {
     type Header = Ipv6Header;
 
-    fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
+    fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
         Self::try_from_buf(bytes)
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
     }
-    fn try_from_bytes(bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
+
+    fn try_from_bytes(bytes: Bytes) -> Result<Self, ParseError> {
         Self::try_from_bytes(bytes)
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
     }
 
     fn to_bytes(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(self.total_len());
+        self.write_header(&mut buf);
+        buf.extend_from_slice(&self.payload);
+        buf.freeze()
+    }
 
-        // --- 1. Basic header (first 40 bytes) ---
+    fn header(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(self.header_len());
+        self.write_header(&mut buf);
+        buf.freeze()
+    }
+
+    fn payload(&self) -> Bytes {
+        self.payload.clone()
+    }
+
+    fn header_len(&self) -> usize {
+        IPV6_HEADER_LEN
+            + self
+                .extensions
+                .iter()
+                .map(Ipv6ExtensionHeader::len)
+                .sum::<usize>()
+    }
+
+    fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
+
+    fn total_len(&self) -> usize {
+        self.header_len() + self.payload_len()
+    }
+
+    fn into_parts(self) -> (Self::Header, Bytes) {
+        (self.header, self.payload)
+    }
+}
+
+impl Ipv6Packet {
+    fn write_header(&self, buf: &mut BytesMut) {
         let vtf_1 = (self.header.version << 4) | (self.header.traffic_class >> 4);
         let vtf_2 =
             ((self.header.traffic_class & 0x0F) << 4) | ((self.header.flow_label >> 16) as u8);
@@ -62,18 +92,16 @@ impl Packet for Ipv6Packet {
         buf.put_u8(vtf_3);
         buf.put_u8(vtf_4);
         buf.put_u16(self.header.payload_length);
-        // First next_header (first extension header if present)
-        let first_next_header = self
+        let first = self
             .extensions
             .first()
-            .map(|ext| ext.next_protocol())
+            .and_then(Ipv6ExtensionHeader::protocol)
             .unwrap_or(self.header.next_header);
-        buf.put_u8(first_next_header.value());
+        buf.put_u8(first.value());
         buf.put_u8(self.header.hop_limit);
         buf.extend_from_slice(&self.header.source.octets());
         buf.extend_from_slice(&self.header.destination.octets());
 
-        // --- 2. Encode the extension header chain ---
         for ext in &self.extensions {
             match ext {
                 Ipv6ExtensionHeader::HopByHop { next, data }
@@ -119,45 +147,19 @@ impl Packet for Ipv6Packet {
                     buf.put_u32(*id);
                 }
 
+                Ipv6ExtensionHeader::Authentication { next, data } => {
+                    buf.put_u8(next.value());
+                    buf.put_u8(((data.len() + 2) / 4).saturating_sub(2) as u8);
+                    buf.extend_from_slice(data);
+                }
                 Ipv6ExtensionHeader::Raw { next: _, raw } => {
                     // Note: assume the raw header already includes the next field
                     buf.extend_from_slice(&raw[..]);
                 }
             }
         }
-
-        // --- 3. Payload ---
-        buf.extend_from_slice(&self.payload);
-
-        buf.freeze()
     }
 
-    fn header(&self) -> Bytes {
-        self.to_bytes().slice(..IPV6_HEADER_LEN)
-    }
-
-    fn payload(&self) -> Bytes {
-        self.payload.clone()
-    }
-
-    fn header_len(&self) -> usize {
-        IPV6_HEADER_LEN
-    }
-
-    fn payload_len(&self) -> usize {
-        self.payload.len()
-    }
-
-    fn total_len(&self) -> usize {
-        self.header_len() + self.payload_len()
-    }
-
-    fn into_parts(self) -> (Self::Header, Bytes) {
-        (self.header, self.payload)
-    }
-}
-
-impl Ipv6Packet {
     /// Parse an IPv6 packet and return a structured error on failure.
     pub fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
         Self::try_from_buf_with_mode(bytes, ParseMode::Lenient)
@@ -170,12 +172,12 @@ impl Ipv6Packet {
 
     /// Parse an IPv6 packet using the requested validation mode.
     pub fn try_from_buf_with_mode(bytes: &[u8], mode: ParseMode) -> Result<Self, ParseError> {
-        parse_ipv6_from_slice(bytes, mode.is_strict())
+        parse_ipv6_parts(bytes, mode.is_strict(), Bytes::copy_from_slice)
     }
 
     /// Parse an owned IPv6 packet using the requested validation mode.
     pub fn try_from_bytes_with_mode(bytes: Bytes, mode: ParseMode) -> Result<Self, ParseError> {
-        parse_ipv6_from_bytes(bytes, mode.is_strict())
+        parse_ipv6_parts(&bytes, mode.is_strict(), |slice| bytes.slice_ref(slice))
     }
 
     /// Parse an IPv6 packet using validation-oriented strict checks.
@@ -191,10 +193,9 @@ impl Ipv6Packet {
     }
 
     pub fn total_len(&self) -> usize {
-        IPV6_HEADER_LEN
-            + self.extensions.iter().map(|ext| ext.len()).sum::<usize>()
-            + self.payload.len()
+        Packet::total_len(self)
     }
+
     pub fn extension(&self, kind: ExtensionHeaderType) -> Option<&Ipv6ExtensionHeader> {
         self.extensions.iter().find(|ext| ext.kind() == kind)
     }
@@ -205,23 +206,64 @@ impl Ipv6Packet {
     }
 }
 
-fn parse_ipv6_from_slice(bytes: &[u8], strict: bool) -> Result<Ipv6Packet, ParseError> {
-    parse_ipv6_parts(bytes, strict, |range| Bytes::copy_from_slice(&bytes[range]))
-}
-
-fn parse_ipv6_from_bytes(bytes: Bytes, strict: bool) -> Result<Ipv6Packet, ParseError> {
-    parse_ipv6_parts(&bytes, strict, |range| bytes.slice(range))
-}
-
-#[allow(clippy::while_let_loop)]
-fn parse_ipv6_parts<F>(
+fn parse_ipv6_parts(
     bytes: &[u8],
     strict: bool,
-    mut slice_bytes: F,
-) -> Result<Ipv6Packet, ParseError>
-where
-    F: FnMut(std::ops::Range<usize>) -> Bytes,
-{
+    store: impl Fn(&[u8]) -> Bytes,
+) -> Result<Ipv6Packet, ParseError> {
+    let mut extensions = Vec::new();
+    let layout = ipv6_layout(bytes, strict, |kind, raw| {
+        let next = IpNextProtocol::new(raw[0]);
+        extensions.push(match kind {
+            IpNextProtocol::Hopopt => Ipv6ExtensionHeader::HopByHop {
+                next,
+                data: store(&raw[2..]),
+            },
+            IpNextProtocol::Ipv6Opts => Ipv6ExtensionHeader::Destination {
+                next,
+                data: store(&raw[2..]),
+            },
+            IpNextProtocol::Ipv6Route => Ipv6ExtensionHeader::Routing {
+                next,
+                routing_type: raw[2],
+                segments_left: raw[3],
+                data: store(&raw[4..]),
+            },
+            IpNextProtocol::Ipv6Frag => Ipv6ExtensionHeader::Fragment {
+                next,
+                offset: u16::from_be_bytes([raw[2], raw[3]]) >> 3,
+                more: raw[3] & 1 != 0,
+                id: u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            },
+            IpNextProtocol::Ah => Ipv6ExtensionHeader::Authentication {
+                next,
+                data: store(&raw[2..]),
+            },
+            _ => unreachable!("only recognized extensions are visited"),
+        });
+    })?;
+    Ok(Ipv6Packet {
+        header: layout.header,
+        extensions,
+        payload: store(layout.payload),
+    })
+}
+
+pub(crate) struct Ipv6Layout<'a> {
+    pub header: Ipv6Header,
+    pub header_len: usize,
+    pub protocol: IpNextProtocol,
+    pub noninitial_fragment: bool,
+    pub payload: &'a [u8],
+}
+
+// Walk the same validated boundaries for owned packets, frame views and slices.
+// Only Ipv6Packet needs to retain a list of decoded extension headers.
+pub(crate) fn ipv6_layout(
+    bytes: &[u8],
+    strict: bool,
+    mut visit: impl FnMut(IpNextProtocol, &[u8]),
+) -> Result<Ipv6Layout<'_>, ParseError> {
     if bytes.len() < IPV6_HEADER_LEN {
         return Err(ParseError::BufferTooShort {
             context: "IPv6 packet",
@@ -278,112 +320,59 @@ where
     let available_end = declared_total_len.min(bytes.len());
 
     let mut offset = IPV6_HEADER_LEN;
-    let mut extensions = Vec::new();
-    loop {
-        match next_header {
-            IpNextProtocol::Hopopt
+    let mut noninitial_fragment = false;
+    while matches!(
+        next_header,
+        IpNextProtocol::Hopopt
+            | IpNextProtocol::Ipv6Opts
             | IpNextProtocol::Ipv6Route
             | IpNextProtocol::Ipv6Frag
-            | IpNextProtocol::Ipv6Opts => {
-                if offset + 2 > available_end {
-                    return Err(ParseError::Truncated {
-                        context: "IPv6 extension header",
-                        expected: offset + 2,
-                        actual: available_end,
+            | IpNextProtocol::Ah
+    ) {
+        let remaining = &bytes[offset..available_end];
+        if remaining.len() < 2 {
+            return Err(ParseError::Truncated {
+                context: "IPv6 extension header",
+                expected: offset + 2,
+                actual: available_end,
+            });
+        }
+        let units = usize::from(remaining[1]);
+        let len = match next_header {
+            IpNextProtocol::Ipv6Frag => 8,
+            IpNextProtocol::Ah => {
+                // AH counts 32-bit words minus two and aligns to 8 bytes on IPv6.
+                let len = (units + 2) * 4;
+                if len < 16 || len % 8 != 0 {
+                    return Err(ParseError::InvalidLength {
+                        context: "IPv6 authentication header",
+                        value: len,
                     });
                 }
-
-                let nh = IpNextProtocol::new(bytes[offset]);
-                let ext_len = bytes[offset + 1] as usize;
-                match next_header {
-                    IpNextProtocol::Hopopt | IpNextProtocol::Ipv6Opts => {
-                        let total_len = 8 + ext_len * 8;
-                        if offset + total_len > available_end {
-                            return Err(ParseError::Truncated {
-                                context: "IPv6 extension header",
-                                expected: offset + total_len,
-                                actual: available_end,
-                            });
-                        }
-                        let data = slice_bytes(offset + 2..offset + total_len);
-                        let ext = if next_header == IpNextProtocol::Hopopt {
-                            Ipv6ExtensionHeader::HopByHop { next: nh, data }
-                        } else {
-                            Ipv6ExtensionHeader::Destination { next: nh, data }
-                        };
-                        extensions.push(ext);
-                        next_header = nh;
-                        offset += total_len;
-                    }
-                    IpNextProtocol::Ipv6Route => {
-                        if offset + 4 > available_end {
-                            return Err(ParseError::Truncated {
-                                context: "IPv6 routing header",
-                                expected: offset + 4,
-                                actual: available_end,
-                            });
-                        }
-                        let routing_type = bytes[offset + 2];
-                        let segments_left = bytes[offset + 3];
-                        let total_len = 8 + ext_len * 8;
-                        if offset + total_len > available_end {
-                            return Err(ParseError::Truncated {
-                                context: "IPv6 routing header",
-                                expected: offset + total_len,
-                                actual: available_end,
-                            });
-                        }
-                        extensions.push(Ipv6ExtensionHeader::Routing {
-                            next: nh,
-                            routing_type,
-                            segments_left,
-                            data: slice_bytes(offset + 4..offset + total_len),
-                        });
-                        next_header = nh;
-                        offset += total_len;
-                    }
-                    IpNextProtocol::Ipv6Frag => {
-                        if offset + 8 > available_end {
-                            return Err(ParseError::Truncated {
-                                context: "IPv6 fragment header",
-                                expected: offset + 8,
-                                actual: available_end,
-                            });
-                        }
-                        let frag_off_flags =
-                            u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]);
-                        let offset_val = frag_off_flags >> 3;
-                        let more = (frag_off_flags & 0x1) != 0;
-                        let id = u32::from_be_bytes([
-                            bytes[offset + 4],
-                            bytes[offset + 5],
-                            bytes[offset + 6],
-                            bytes[offset + 7],
-                        ]);
-                        extensions.push(Ipv6ExtensionHeader::Fragment {
-                            next: nh,
-                            offset: offset_val,
-                            more,
-                            id,
-                        });
-                        next_header = nh;
-                        offset += 8;
-                        // Later fragments contain continuation data, not an extension chain.
-                        if offset_val != 0 {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
+                len
             }
-            _ => break,
+            _ => (units + 1) * 8,
+        };
+        let raw = remaining.get(..len).ok_or(ParseError::Truncated {
+            context: "IPv6 extension header",
+            expected: offset + len,
+            actual: available_end,
+        })?;
+        visit(next_header, raw);
+        noninitial_fragment = next_header == IpNextProtocol::Ipv6Frag
+            && u16::from_be_bytes([raw[2], raw[3]]) >> 3 != 0;
+        next_header = IpNextProtocol::new(raw[0]);
+        offset += len;
+        if noninitial_fragment {
+            break;
         }
     }
-
-    Ok(Ipv6Packet {
+    Ok(Ipv6Layout {
         header,
-        extensions,
-        payload: slice_bytes(offset..available_end),
+        header_len: offset,
+        protocol: next_header,
+        noninitial_fragment,
+        payload: &bytes[offset..available_end],
     })
 }
 
@@ -583,6 +572,7 @@ pub enum ExtensionHeaderType {
     Destination,
     Routing,
     Fragment,
+    Authentication,
     Unknown(u8),
 }
 
@@ -609,6 +599,12 @@ pub enum Ipv6ExtensionHeader {
         more: bool,
         id: u32,
     },
+    /// Authentication header. Data includes the reserved bytes, SPI, sequence
+    /// number and integrity check value. Parsing does not verify authentication.
+    Authentication {
+        next: IpNextProtocol,
+        data: Bytes,
+    },
     Raw {
         next: IpNextProtocol,
         raw: Bytes,
@@ -616,13 +612,24 @@ pub enum Ipv6ExtensionHeader {
 }
 
 impl Ipv6ExtensionHeader {
+    pub(crate) fn protocol(&self) -> Option<IpNextProtocol> {
+        Some(match self {
+            Self::HopByHop { .. } => IpNextProtocol::Hopopt,
+            Self::Destination { .. } => IpNextProtocol::Ipv6Opts,
+            Self::Routing { .. } => IpNextProtocol::Ipv6Route,
+            Self::Fragment { .. } => IpNextProtocol::Ipv6Frag,
+            Self::Authentication { .. } => IpNextProtocol::Ah,
+            Self::Raw { .. } => return None,
+        })
+    }
+
     pub fn next_protocol(&self) -> IpNextProtocol {
         match self {
             Ipv6ExtensionHeader::HopByHop { next, .. } => *next,
             Ipv6ExtensionHeader::Destination { next, .. } => *next,
             Ipv6ExtensionHeader::Routing { next, .. } => *next,
             Ipv6ExtensionHeader::Fragment { next, .. } => *next,
-            Ipv6ExtensionHeader::Raw { next, .. } => *next,
+            Self::Authentication { next, .. } | Self::Raw { next, .. } => *next,
         }
     }
     pub fn len(&self) -> usize {
@@ -637,7 +644,8 @@ impl Ipv6ExtensionHeader {
                 base.div_ceil(8) * 8
             }
             Ipv6ExtensionHeader::Fragment { .. } => 8,
-            Ipv6ExtensionHeader::Raw { raw, .. } => raw.len(),
+            Self::Authentication { data, .. } => 2 + data.len(),
+            Self::Raw { raw, .. } => raw.len(),
         }
     }
 
@@ -651,6 +659,7 @@ impl Ipv6ExtensionHeader {
             Ipv6ExtensionHeader::Destination { .. } => ExtensionHeaderType::Destination,
             Ipv6ExtensionHeader::Routing { .. } => ExtensionHeaderType::Routing,
             Ipv6ExtensionHeader::Fragment { .. } => ExtensionHeaderType::Fragment,
+            Self::Authentication { .. } => ExtensionHeaderType::Authentication,
             Ipv6ExtensionHeader::Raw { raw, .. } => {
                 // Even for Raw we can read the first byte to guess the kind
                 let kind = raw.first().copied().unwrap_or(0xff);

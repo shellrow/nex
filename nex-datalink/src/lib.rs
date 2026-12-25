@@ -289,6 +289,14 @@ impl Config {
                 requirement: "must be greater than zero",
             });
         }
+        if self.read_buffer_size > isize::MAX as usize
+            || self.write_buffer_size > isize::MAX as usize
+        {
+            return Err(DatalinkError::InvalidConfig {
+                field: "buffer size",
+                requirement: "must fit a Rust byte slice",
+            });
+        }
         #[cfg(windows)]
         if self.read_buffer_size > i32::MAX as usize || self.write_buffer_size > u32::MAX as usize {
             return Err(DatalinkError::InvalidConfig {
@@ -430,6 +438,22 @@ mod tests {
         assert_eq!(cfg.bpf_fd_attempts, 1000);
         assert!(cfg.linux_fanout.is_none());
         assert!(cfg.promiscuous);
+    }
+
+    #[test]
+    fn config_validate_rejects_impossible_allocations() {
+        assert!(
+            Config::default()
+                .with_read_buffer_size(usize::MAX)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Config::default()
+                .with_write_buffer_size(usize::MAX)
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

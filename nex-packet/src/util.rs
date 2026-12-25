@@ -81,12 +81,6 @@ fn finalize_checksum(sum: u32) -> u16be {
     !fold_sum(sum) as u16
 }
 
-// Preserve the end-around carry even when the accumulator itself overflows.
-fn add_word(sum: u32, word: u32) -> u32 {
-    let (sum, carry) = sum.overflowing_add(word);
-    sum + u32::from(carry)
-}
-
 /// Calculate the checksum for a packet built on IPv4. Used by UDP and TCP.
 pub fn ipv4_checksum(
     data: &[u8],
@@ -96,24 +90,15 @@ pub fn ipv4_checksum(
     destination: &Ipv4Addr,
     next_level_protocol: IpNextProtocol,
 ) -> u16be {
-    let mut sum = 0u32;
-
-    // Checksum pseudo-header
-    sum += ipv4_word_sum(source);
-    sum += ipv4_word_sum(destination);
-    sum += next_level_protocol as u32;
-
-    let len = data.len() + extra_data.len();
-    let len = len as u32;
-    sum += (len >> 16) + (len & 0xffff);
-
-    // Checksum packet header and data
-    sum += sum_be_words_joined(data, skipword, extra_data);
-
-    finalize_checksum(sum)
+    transport_checksum(
+        ipv4_word_sum(source) + ipv4_word_sum(destination),
+        next_level_protocol,
+        data.len() + extra_data.len(),
+        sum_be_words_joined(data, skipword, extra_data),
+    )
 }
 
-fn ipv4_word_sum(ip: &Ipv4Addr) -> u32 {
+pub(crate) fn ipv4_word_sum(ip: &Ipv4Addr) -> u32 {
     let octets = ip.octets();
     ((octets[0] as u32) << 8 | octets[1] as u32) + ((octets[2] as u32) << 8 | octets[3] as u32)
 }
@@ -127,71 +112,74 @@ pub fn ipv6_checksum(
     destination: &Ipv6Addr,
     next_level_protocol: IpNextProtocol,
 ) -> u16be {
-    let mut sum = 0u32;
-
-    // Checksum pseudo-header
-    sum += ipv6_word_sum(source);
-    sum += ipv6_word_sum(destination);
-    sum += next_level_protocol as u32;
-
-    let len = data.len() + extra_data.len();
-    let len = len as u32;
-    sum += (len >> 16) + (len & 0xffff);
-
-    // Checksum packet header and data
-    sum += sum_be_words_joined(data, skipword, extra_data);
-
-    finalize_checksum(sum)
+    transport_checksum(
+        ipv6_word_sum(source) + ipv6_word_sum(destination),
+        next_level_protocol,
+        data.len() + extra_data.len(),
+        sum_be_words_joined(data, skipword, extra_data),
+    )
 }
 
-fn ipv6_word_sum(ip: &Ipv6Addr) -> u32 {
+pub(crate) fn ipv6_word_sum(ip: &Ipv6Addr) -> u32 {
     ip.segments().iter().map(|x| *x as u32).sum()
+}
+
+/// Combine the address words, protocol and length with a segment sum.
+/// The segment includes the transport header with its checksum field zeroed.
+pub(crate) fn transport_checksum(
+    address_sum: u32,
+    protocol: IpNextProtocol,
+    length: usize,
+    segment_sum: u32,
+) -> u16be {
+    let len = length as u32;
+    let pseudo = address_sum + u32::from(protocol.value()) + (len >> 16) + (len & 0xffff);
+    finalize_checksum(pseudo + segment_sum)
 }
 
 /// Sum all words (16 bit chunks) in the given data. The word at word offset
 /// `skipword` will be skipped. Each word is treated as big endian.
-fn sum_be_words(data: &[u8], skipword: usize) -> u32 {
-    if data.is_empty() {
-        return 0;
-    }
-    let len = data.len();
-    let mut cur_data = data;
-    let mut sum = 0u32;
-    let mut i = 0;
-    while cur_data.len() >= 2 {
-        if i != skipword {
-            sum = add_word(sum, ((cur_data[0] as u32) << 8) | cur_data[1] as u32);
+fn sum_be_words(data: &[u8], mut skipword: usize) -> u32 {
+    let (words, tail) = data.as_chunks::<2>();
+    let mut sum = 0;
+    // A block of 65,536 maximum words plus the previous folded carry fits
+    // in u32. Keeping the inner loop branch-free allows vectorization.
+    for block in words.chunks(65_536) {
+        let mut subtotal = block
+            .iter()
+            .map(|word| u32::from(u16::from_be_bytes(*word)))
+            .sum::<u32>();
+        if let Some(word) = block.get(skipword) {
+            subtotal -= u32::from(u16::from_be_bytes(*word));
         }
-        cur_data = &cur_data[2..];
-        i += 1;
+        skipword = skipword.wrapping_sub(block.len());
+        sum = fold_sum(sum + subtotal);
     }
-
-    // If the length is odd, make sure to checksum the final byte
-    if i != skipword && len & 1 != 0 {
-        sum = add_word(sum, (data[len - 1] as u32) << 8);
+    if let [high] = tail
+        && skipword != 0
+    {
+        sum = fold_sum(sum + (u32::from(*high) << 8));
     }
-
-    fold_sum(sum)
+    sum
 }
 
 /// Sum two logically contiguous byte slices without allocating.
-///
-/// Treating each slice independently would incorrectly pad an odd final byte
-/// from `data` before consuming the first byte from `extra_data`.
-fn sum_be_words_joined(data: &[u8], skipword: usize, extra_data: &[u8]) -> u32 {
-    let mut bytes = data.iter().chain(extra_data);
-    let mut word_index = 0;
-    let mut sum = 0u32;
-
-    while let Some(high) = bytes.next() {
-        let low = bytes.next().copied().unwrap_or(0);
-        if word_index != skipword {
-            sum = add_word(sum, ((*high as u32) << 8) | low as u32);
-        }
-        word_index += 1;
+pub(crate) fn sum_be_words_joined(data: &[u8], skipword: usize, extra_data: &[u8]) -> u32 {
+    if extra_data.is_empty() {
+        return sum_be_words(data, skipword);
     }
-
-    fold_sum(sum)
+    let even_len = data.len() & !1;
+    let mut sum = sum_be_words(&data[..even_len], skipword);
+    let mut next_word = even_len / 2;
+    let mut rest = extra_data;
+    if data.len() != even_len {
+        if skipword != next_word {
+            sum += u32::from(u16::from_be_bytes([data[even_len], extra_data[0]]));
+        }
+        rest = &extra_data[1..];
+        next_word += 1;
+    }
+    fold_sum(sum + sum_be_words(rest, skipword.wrapping_sub(next_word)))
 }
 
 #[cfg(test)]

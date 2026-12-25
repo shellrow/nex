@@ -26,9 +26,9 @@ fn source_address(packet: &[u8]) -> Option<Ipv4Addr> {
 | `nex::datalink` | `nex-datalink` | Link-layer capture and transmission |
 | `nex::socket` | `nex-socket` | Socket configuration and I/O |
 
-See the [examples](https://github.com/shellrow/nex/tree/main/examples) for packet capture and socket usage. The [packet guide](https://github.com/shellrow/nex/blob/main/docs/PACKET_MODEL.md) covers parsing, buffer ownership, and migrating DNS records to 0.29.
+See the [examples](https://github.com/shellrow/nex/tree/main/examples) for packet capture and socket usage. The [packet guide](https://github.com/shellrow/nex/blob/main/docs/PACKET_MODEL.md) covers parsing, buffer ownership, IPv6 extensions, and DNS migration. See the [changelog](CHANGELOG.md) for API changes.
 
-Applications using conversions between `nex-core` and `netdev` interface types should use `netdev` 0.48 with nex 0.29.
+Applications using conversions between `nex-core` and `netdev` interface types should use `netdev` 0.48 with nex 0.30.
 
 ## Features
 
@@ -41,6 +41,10 @@ The top-level crate has no default features. Enable features with, for example, 
 | `winptap` | `nex`, `nex-datalink` | Receive-only Windows Packet Monitor capture |
 | `serde` | `nex`, `nex-core`, `nex-packet`, `nex-datalink` | Serialization for supported networking types |
 | `gateway` | `nex-core` | Default interface and gateway discovery, enabled by default on this crate |
+
+## UDP packet information
+
+On Linux and macOS, enable `UdpConfig::with_recv_pktinfo(true)` to request the local destination address and incoming interface index. Use `UdpSocket::recv_msg` or, with the `async` feature, `AsyncUdpSocket::recv_msg` on Unix. Check `meta.truncated` before parsing `&buffer[..meta.bytes_read]`. A datagram that exactly fills the buffer can still be complete. The async methods honor configured read and write timeouts and require Tokio time support when a timeout is set.
 
 ## Platform requirements
 

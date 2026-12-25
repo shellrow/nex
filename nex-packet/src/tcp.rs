@@ -421,6 +421,11 @@ impl TcpOptionPacket {
             data: data.freeze(),
         }
     }
+    /// Returns the option data without the kind and length octets.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
     /// Get the TCP option kind.
     pub fn kind(&self) -> TcpOptionKind {
         self.kind
@@ -503,37 +508,17 @@ pub struct TcpPacket {
 impl Packet for TcpPacket {
     type Header = TcpHeader;
 
-    fn try_from_buf(bytes: &[u8]) -> Result<Self, crate::parse::ParseError> {
+    fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
         Self::try_from_buf(bytes)
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
     }
-    fn try_from_bytes(mut bytes: Bytes) -> Result<Self, crate::parse::ParseError> {
-        Self::try_from_bytes(bytes.split_to(bytes.len()))
-            .ok()
-            .ok_or(crate::parse::ParseError::Malformed {
-                context: std::any::type_name::<Self>(),
-            })
+
+    fn try_from_bytes(bytes: Bytes) -> Result<Self, ParseError> {
+        Self::try_from_bytes(bytes)
     }
 
     fn to_bytes(&self) -> Bytes {
-        // Calculate the actual encoded length of TCP options
-        let mut enc_opt_len = 0usize;
-        for opt in &self.header.options {
-            match opt.kind {
-                TcpOptionKind::EOL | TcpOptionKind::NOP => enc_opt_len += 1,
-                _ => {
-                    // Total length including kind + length fields
-                    let len = opt.length.unwrap_or(2) as usize;
-                    enc_opt_len += len;
-                }
-            }
-        }
-        // Round up to the nearest 4-byte boundary
-        let padded_opt_len = (enc_opt_len + 3) & !3;
-        let header_len = TCP_HEADER_LEN + padded_opt_len;
+        let header_len = self.header_len();
+        let padded_opt_len = header_len - TCP_HEADER_LEN;
         // In 32-bit words
         let data_offset_words = (header_len / 4) as u8;
 
@@ -605,7 +590,9 @@ impl Packet for TcpPacket {
 
         let total = base + opt_len;
         // The TCP header is always rounded to a 4 byte boundary
-        (total + 3) & !0x03
+        total
+            .next_multiple_of(4)
+            .max(usize::from(self.header.data_offset.min(15)) * 4)
     }
 
     fn payload_len(&self) -> usize {
@@ -623,112 +610,29 @@ impl Packet for TcpPacket {
 
 impl TcpPacket {
     /// Parse a TCP packet and return a structured error on failure.
-    pub fn try_from_buf(mut bytes: &[u8]) -> Result<Self, ParseError> {
-        if bytes.len() < TCP_HEADER_LEN {
-            return Err(ParseError::BufferTooShort {
-                context: "TCP packet",
-                minimum: TCP_HEADER_LEN,
-                actual: bytes.len(),
-            });
-        }
-
-        let source = bytes.get_u16();
-        let destination = bytes.get_u16();
-        let sequence = bytes.get_u32();
-        let acknowledgement = bytes.get_u32();
-
-        let offset_reserved = bytes.get_u8();
-        let data_offset = offset_reserved >> 4;
-        let reserved = offset_reserved & 0x0F;
-
-        let flags = bytes.get_u8();
-        let window = bytes.get_u16();
-        let checksum = bytes.get_u16();
-        let urgent_ptr = bytes.get_u16();
-
-        let header_len = data_offset as usize * 4;
-        if header_len < TCP_HEADER_LEN {
-            return Err(ParseError::InvalidLength {
-                context: "TCP data offset",
-                value: header_len,
-            });
-        }
-        if bytes.len() + TCP_HEADER_LEN < header_len {
-            return Err(ParseError::Truncated {
-                context: "TCP header",
-                expected: header_len,
-                actual: bytes.len() + TCP_HEADER_LEN,
-            });
-        }
-
-        let mut options = Vec::new();
-        let options_len = header_len - TCP_HEADER_LEN;
-        let (mut options_bytes, rest) = bytes.split_at(options_len);
-        bytes = rest;
-
-        while options_bytes.has_remaining() {
-            let kind = TcpOptionKind::new(options_bytes.get_u8());
-            match kind {
-                TcpOptionKind::EOL => {
-                    options.push(TcpOptionPacket {
-                        kind,
-                        length: None,
-                        data: Bytes::new(),
-                    });
-                    break;
-                }
-                TcpOptionKind::NOP => {
-                    options.push(TcpOptionPacket {
-                        kind,
-                        length: None,
-                        data: Bytes::new(),
-                    });
-                }
-                _ => {
-                    if options_bytes.remaining() < 1 {
-                        return Err(ParseError::Malformed {
-                            context: "TCP options",
-                        });
-                    }
-                    let len = options_bytes.get_u8();
-                    if len < 2 || (len as usize) > options_bytes.remaining() + 2 {
-                        return Err(ParseError::InvalidLength {
-                            context: "TCP option length",
-                            value: len as usize,
-                        });
-                    }
-                    let data_len = (len - 2) as usize;
-                    let (data_slice, rest) = options_bytes.split_at(data_len);
-                    options_bytes = rest;
-                    options.push(TcpOptionPacket {
-                        kind,
-                        length: Some(len),
-                        data: Bytes::copy_from_slice(data_slice),
-                    });
-                }
-            }
-        }
-
-        Ok(TcpPacket {
-            header: TcpHeader {
-                source,
-                destination,
-                sequence,
-                acknowledgement,
-                data_offset: u4::from_be(data_offset),
-                reserved: u4::from_be(reserved),
-                flags,
-                window,
-                checksum,
-                urgent_ptr,
-                options,
-            },
-            payload: Bytes::copy_from_slice(bytes),
+    pub fn try_from_buf(bytes: &[u8]) -> Result<Self, ParseError> {
+        let (header, payload) = Self::parse_parts(bytes, Bytes::copy_from_slice)?;
+        Ok(Self {
+            header,
+            payload: Bytes::copy_from_slice(payload),
         })
     }
 
-    /// Parse a TCP packet from owned bytes while preserving payload slices when possible.
-    pub fn try_from_bytes(bytes: Bytes) -> Result<Self, ParseError> {
+    /// Parse a packet from owned bytes while sharing the payload storage.
+    pub fn try_from_bytes(mut bytes: Bytes) -> Result<Self, ParseError> {
+        let (header, _) = Self::parse_parts(&bytes, |slice| bytes.slice_ref(slice))?;
+        bytes.advance(usize::from(header.data_offset) * 4);
+        Ok(Self {
+            header,
+            payload: bytes,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn parse_parts(
+        bytes: &[u8],
+        store: impl Fn(&[u8]) -> Bytes,
+    ) -> Result<(TcpHeader, &[u8]), ParseError> {
         if bytes.len() < TCP_HEADER_LEN {
             return Err(ParseError::BufferTooShort {
                 context: "TCP packet",
@@ -810,15 +714,15 @@ impl TcpPacket {
                     options.push(TcpOptionPacket {
                         kind,
                         length: Some(len),
-                        data: bytes.slice(offset..offset + data_len),
+                        data: store(&bytes[offset..offset + data_len]),
                     });
                     offset += data_len;
                 }
             }
         }
 
-        Ok(TcpPacket {
-            header: TcpHeader {
+        Ok((
+            TcpHeader {
                 source,
                 destination,
                 sequence,
@@ -831,8 +735,8 @@ impl TcpPacket {
                 urgent_ptr,
                 options,
             },
-            payload: bytes.slice(header_len..),
-        })
+            &bytes[header_len..],
+        ))
     }
 
     pub fn tcp_options_length(&self) -> usize {
@@ -1222,9 +1126,8 @@ pub fn ipv4_checksum(packet: &TcpPacket, source: &Ipv4Addr, destination: &Ipv4Ad
 /// accepts an extra slice of data that will be included in the checksum
 /// as being part of the data portion of the packet.
 ///
-/// If `packet` contains an odd number of bytes the last byte will not be
-/// counted as the first byte of a word together with the first byte of
-/// `extra_data`.
+/// If `packet` has an odd length, its last byte and the first byte of
+/// `extra_data` form a single checksum word.
 pub fn ipv4_checksum_adv(
     packet: &TcpPacket,
     extra_data: &[u8],
@@ -1250,9 +1153,8 @@ pub fn ipv6_checksum(packet: &TcpPacket, source: &Ipv6Addr, destination: &Ipv6Ad
 /// accepts an extra slice of data that will be included in the checksum
 /// as being part of the data portion of the packet.
 ///
-/// If `packet` contains an odd number of bytes the last byte will not be
-/// counted as the first byte of a word together with the first byte of
-/// `extra_data`.
+/// If `packet` has an odd length, its last byte and the first byte of
+/// `extra_data` form a single checksum word.
 pub fn ipv6_checksum_adv(
     packet: &TcpPacket,
     extra_data: &[u8],
